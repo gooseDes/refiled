@@ -12,12 +12,13 @@ Refiled is a Linux file manager with a list, a grid, and an optional spatial can
 Connect the signed Pacman repository once, then install Refiled.
 
 ```sh
-installer=$(mktemp)
-if curl -fsSL https://raw.githubusercontent.com/gooseDes/refiled/main/packaging/arch/setup-pacman.sh -o "$installer" &&
-   sudo bash "$installer"; then
-  sudo pacman -Syu refiled-bin
-fi
-rm -- "$installer"
+bash -c '
+  installer=$(mktemp) || exit
+  trap "rm -- \"\$installer\"" EXIT
+  curl -fsSL https://raw.githubusercontent.com/gooseDes/refiled/main/packaging/arch/setup-pacman.sh -o "$installer" &&
+    sudo bash "$installer" &&
+    sudo pacman -Syu refiled-bin
+'
 ```
 
 Refiled then updates with the rest of your system when you run `sudo pacman -Syu`. The setup script verifies the repository with a pinned public key and adds the `[refiled]` entry to Pacman.
