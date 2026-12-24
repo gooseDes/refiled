@@ -78,6 +78,10 @@ impl Window {
         if files.is_empty() || (cut && files.iter().any(|file| file.uri().starts_with("trash:"))) {
             return;
         }
+        if cut && files.iter().any(|file| self.archive_contains(file)) {
+            self.toast(&tr("Copy files out of the archive before making changes."));
+            return;
+        }
         let Some(window) = self.window.upgrade() else {
             return;
         };
@@ -112,7 +116,7 @@ impl Window {
     }
 
     pub(super) fn can_paste_files(&self) -> bool {
-        if self.in_trash() {
+        if self.in_trash() || self.in_archive() {
             return false;
         }
         self.window.upgrade().is_some_and(|window| {

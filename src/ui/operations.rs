@@ -1,5 +1,5 @@
 use super::{
-    Window,
+    Window, archive,
     conversion::{self, Format},
     hero::{IconPose, Landing},
 };
@@ -37,6 +37,11 @@ pub(super) enum Job {
     Restore(Change),
     EmptyTrash,
     Convert(gio::File, Format),
+    OpenArchive {
+        file: gio::File,
+        password: Option<String>,
+        from: gio::File,
+    },
     Paste {
         files: Vec<gio::File>,
         cut: bool,
@@ -54,6 +59,28 @@ pub struct Operations {
 
 impl Window {
     pub(super) fn enqueue(&self, job: Job) {
+        let changes_archive = match &job {
+            Job::Move(changes) => changes.iter().any(|change| {
+                self.archive_contains(&change.movement.from)
+                    || self.archive_contains(&change.movement.to)
+            }),
+            Job::Trash(files) => files.iter().any(|file| self.archive_contains(file)),
+            Job::Paste {
+                files,
+                cut,
+                destination,
+                ..
+            } => {
+                self.archive_contains(destination)
+                    || (*cut && files.iter().any(|file| self.archive_contains(file)))
+            }
+            Job::Convert(file, _) => self.archive_contains(file),
+            _ => false,
+        };
+        if changes_archive {
+            self.toast(&tr("Copy files out of the archive before making changes."));
+            return;
+        }
         if matches!(job, Job::Undo)
             && self.operations.cancel.borrow().is_none()
             && self.operations.undo.borrow().is_empty()
@@ -144,6 +171,31 @@ impl Window {
                 Job::EmptyTrash => {
                     state.progress.set_text(Some(&tr("Emptying Trash…")));
                     state.empty_trash(&cancel).await;
+                }
+                Job::OpenArchive {
+                    file,
+                    password,
+                    from,
+                } => {
+                    state.progress.set_text(Some(&tr("Opening archive…")));
+                    let result = archive::open(file.clone(), password.as_deref(), &cancel).await;
+                    if !cancel.is_cancelled() && state.current().equal(&from) {
+                        match result {
+                            Ok(archive) => {
+                                let root = archive.root.clone();
+                                state.archives.borrow_mut().push(archive);
+                                state.navigate(root);
+                            }
+                            Err(archive::Error::Password) => {
+                                state.ask_archive_password(file, password.is_some())
+                            }
+                            Err(archive::Error::Failed(error)) => state.toast(&format!(
+                                "{} {}",
+                                tr("Could not open archive:"),
+                                glib::markup_escape_text(&error),
+                            )),
+                        }
+                    }
                 }
                 Job::Convert(file, format) => {
                     state.progress.set_text(Some(&tr("Converting…")));

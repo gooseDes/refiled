@@ -98,6 +98,7 @@ impl Window {
         self.sidebar.append(&self.bookmarks);
         self.setup_bookmark_drop();
         self.sidebar.append(&self.devices);
+        self.sidebar.append(&self.kde_connect.section);
         self.volume_monitor.connect_mount_added({
             let weak = self.weak.clone();
             move |_, _| {
@@ -163,6 +164,9 @@ impl Window {
             appearance.append_item(&item);
         }
         menu.append_submenu(Some(&tr("Appearance")), &appearance);
+        let settings = gio::Menu::new();
+        settings.append(Some(&tr("KDE Connect")), Some("win.kde-connect"));
+        menu.append_submenu(Some(&tr("Settings")), &settings);
         let bookmarks = gio::Menu::new();
         bookmarks.append(Some(&tr("Bookmark Current Folder")), Some("win.bookmark"));
         bookmarks.append(Some(&tr("Remove Current Bookmark")), Some("win.unbookmark"));
@@ -191,6 +195,7 @@ impl Window {
             }
         });
         window.add_action(&hidden);
+        self.setup_kde_connect(&window);
 
         let theme = self.data.borrow().theme.clone();
         let theme = if theme.is_empty() { "system" } else { &theme };
@@ -357,7 +362,7 @@ impl Window {
     }
 
     pub(super) fn modify_bookmark(&self, folder: gio::File, remove: bool) {
-        if folder.uri().starts_with("trash:") {
+        if folder.uri().starts_with("trash:") || self.archive_contains(&folder) {
             return;
         }
         let weak = self.weak.clone();

@@ -80,6 +80,7 @@ pub struct Data {
     pub show_hidden: bool,
     pub grid: bool,
     pub theme: String,
+    pub kde_connect: bool,
 }
 
 pub fn data_path() -> PathBuf {
@@ -140,9 +141,11 @@ mod tests {
         });
         data.folders.entry("file:///two".into()).or_default();
         data.grid = true;
+        data.kde_connect = true;
         data.save(&path).unwrap();
         let restored = Data::load_with_legacy(&path, &legacy).unwrap();
         assert!(restored.grid);
+        assert!(restored.kde_connect);
         assert!(restored.folders["file:///one"].open);
         assert_eq!(restored.folders["file:///one"].zoom, 1.5);
         assert_eq!(

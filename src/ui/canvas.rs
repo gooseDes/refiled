@@ -302,12 +302,14 @@ impl Canvas {
                     }
                 }
                 item.label.set_label(&entry.name());
+                super::views::mark_hidden(&item.widget, entry.is_hidden());
                 item.entry = entry;
                 continue;
             }
             let widget = gtk::Box::new(gtk::Orientation::Vertical, 2);
             widget.set_can_target(false);
             widget.add_css_class("canvas-item");
+            super::views::mark_hidden(&widget, entry.is_hidden());
             let icon = gtk::Image::new();
             icon.set_halign(gtk::Align::Center);
             icon.set_can_target(false);
@@ -548,6 +550,9 @@ impl Window {
     }
 
     fn drop_payload(&self, payload: &Payload, screen: Point) -> bool {
+        if self.in_archive() || self.archive_contains(&payload.entry.file) {
+            return false;
+        }
         if payload.from_folder.is_some() {
             if let Some(movement) = Move::into(&payload.entry.file, &self.current()) {
                 let position = self.layout.borrow().world(screen);

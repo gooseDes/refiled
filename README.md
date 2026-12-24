@@ -26,7 +26,7 @@ Refiled then updates with the rest of your system when you run `sudo pacman -Syu
 For a one-time installation, download the Arch package from [GitHub Releases](https://github.com/gooseDes/refiled/releases/latest) and use its filename.
 
 ```sh
-sudo pacman -U ./refiled-bin-0.2.0-1-x86_64.pkg.tar.zst
+sudo pacman -U ./refiled-bin-0.3.0-1-x86_64.pkg.tar.zst
 ```
 
 **Debian 13 (amd64)**
@@ -34,10 +34,21 @@ sudo pacman -U ./refiled-bin-0.2.0-1-x86_64.pkg.tar.zst
 Download the `.deb` from [GitHub Releases](https://github.com/gooseDes/refiled/releases/latest) and use its filename.
 
 ```sh
-sudo apt install ./refiled_0.2.0-1_amd64.deb
+sudo apt install ./refiled_0.3.0-1_amd64.deb
 ```
 
 Launch **Refiled** from the application menu, or run `refiled /path/to/folder`.
+
+### Command-line options
+
+| Option | Behavior |
+| --- | --- |
+| `--version` | Print the installed Refiled version. |
+| `-w`, `--new-window` | Open a new window for each supplied location. With no locations, open Home. |
+| `-s`, `--select` | Open each item's parent folder and select the specified items. Combine with `-w` to use new windows. |
+| `-q`, `--quit` | Close all Refiled windows. Windows with a file operation in progress stay open. |
+
+Locations accept paths and file URIs. For example, `refiled -ws ~/Documents/report.pdf` selects the report in a new window.
 
 ## Build the packages
 
@@ -46,7 +57,7 @@ Each native package is built on its target distribution. Use Rust 1.92 or newer 
 **Arch Linux**
 
 ```sh
-sudo pacman -S --needed base-devel rust gtk4 libadwaita gettext gvfs ffmpeg poppler
+sudo pacman -S --needed base-devel rust gtk4 libadwaita gettext gvfs ffmpeg poppler 7zip bubblewrap
 ./packaging/arch/build.sh
 ```
 
@@ -64,7 +75,18 @@ Install a current Rust toolchain before running the Debian build. The `.deb` is 
 
 ### Publish a release
 
-Update the version in `Cargo.toml` and refresh `Cargo.lock`. Commit the changes and push a matching tag such as `v0.2.0`. [GitHub Actions](https://github.com/gooseDes/refiled/actions/workflows/release.yml) tests both builds and package installations. When both jobs pass for a tag, Actions publishes the two packages and their checksums to GitHub Releases. It then downloads the published Arch package, checks its SHA-256, and signs the package and indexes for the Pacman repository on the `pacman` branch.
+On `main`, commit the changes you want in the release and set the new version in `Cargo.toml`. For example, after setting the version to `0.4.0`, run the following commands.
+
+```sh
+cargo check
+cargo test --locked
+git add Cargo.toml Cargo.lock
+git commit -m "Release Refiled 0.4.0"
+git tag -a v0.4.0 -m "Refiled 0.4.0"
+git push --atomic origin main refs/tags/v0.4.0
+```
+
+`cargo check` refreshes the lockfile after the version change. The Git tag must match the Cargo version with a `v` prefix. Once both package installation checks pass, [GitHub Actions](https://github.com/gooseDes/refiled/actions/workflows/release.yml) publishes the Arch and Debian packages and their checksums. It then verifies and signs the published Arch package and updates the index on the `pacman` branch. Wait for **Update Pacman repository** to pass before announcing the release.
 
 To resync the latest release, run the [Pacman repository workflow](https://github.com/gooseDes/refiled/actions/workflows/pacman.yml) manually on `main`. It uses the repository's `REFILED_PACMAN_SIGNING_KEY` Actions secret. If the signing key changes, update the checked-in public key and the installer fingerprint, publish a new version, and have users rerun the updated installer.
 
@@ -92,6 +114,8 @@ The project uses GTK 4.12+, libadwaita 1.5+, and GLib/GIO 2.72+. On another dist
 | Keep notes | Right-click the canvas background to create a note. Double-click a note to edit it. |
 | Convert a local file | Right-click a supported file and choose **Convert To…**. Refiled saves the result beside the source with a unique name. |
 | Inspect a folder | Click for a scrollable preview, double-click to enter, or press Esc to dismiss the preview. Drag an item from the preview to move it up into the current folder. |
+| Browse an archive | Double-click a local archive and enter its password if prompted. Open subfolders and use Copy and Paste to take files out. |
+| Use KDE Connect | Enable **Settings → KDE Connect** in Refiled's main menu. Right-click local files and choose **Send to Device…**, or click a paired device in the sidebar to browse its shared folders. |
 | Move items on disk | Drop or throw an item or selection toward a highlighted folder. Click a flying item to stop it. Ctrl+Z undoes the last group of moves. |
 | Edit the path | Click the empty part of the path bar or press Ctrl+L. Use the arrow keys to pick a suggestion, Tab to complete it, Enter to open the location, or Esc to leave the editor. |
 | Search | Ctrl+F searches the current folder and its descendants. Ctrl+Shift+F searches the device and mounted drives. |
@@ -108,6 +132,10 @@ Canvas and folder-preview transitions use libadwaita springs. File icons animate
 The canvas uses cached system thumbnails when present. It can also display images, video frames, PDF first pages, and embedded audio artwork. Folders and files without thumbnails use their usual icons.
 
 Conversion supports common image, video and audio formats, audio extraction, and individual video frames. Image-to-PDF uses the image as a single page. PDF export can render the first page as an image or SVG, or export the whole document as text or PostScript. Install Pandoc (`pandoc-cli` on Arch, `pandoc` on Debian) for additional document and e-book formats or LibreOffice for office documents, spreadsheets and presentations. The menu shows formats supported by the installed tools.
+
+Archive previews are read-only. Refiled uses 7-Zip and Bubblewrap to unpack local ZIP, 7z, RAR, TAR and related formats into a private runtime directory. Password-protected ZIP and 7z archives prompt for their password. RAR availability depends on the installed 7-Zip build. Debian provides its RAR add-on as `7zip-rar`.
+
+KDE Connect integration is off by default. Install KDE Connect and pair the devices there first. File browsing also needs SSHFS on the computer and the peer's filesystem sharing plugin with storage access granted. To send files, the peer must have its sharing plugin enabled.
 
 ## Verify locally
 

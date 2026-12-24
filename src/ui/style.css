@@ -55,6 +55,7 @@
   transition: opacity 145ms ease-out;
 }
 .file-row.native-drag, .file-tile.native-drag { opacity: 0.43; }
+.hidden-file > image, .hidden-file > label, .search-result.hidden-file > box { opacity: 0.50; }
 .canvas-item.lifted {
   background-color: alpha(var(--view-bg-color, @theme_base_color), 0.94);
   box-shadow: 0 5px 14px alpha(var(--view-fg-color, @theme_fg_color), 0.16);

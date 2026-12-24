@@ -62,7 +62,11 @@ pub fn factory(grid: bool, state: Weak<Window>) -> gtk::SignalListItemFactory {
             row.append(&detail);
         }
         let drag_item = item.downgrade();
+        let drag_state = setup_state.clone();
         row.add_controller(super::canvas::drag_source(&row, move || {
+            if drag_state.upgrade()?.in_archive() {
+                return None;
+            }
             let object = drag_item
                 .upgrade()?
                 .item()?
@@ -103,6 +107,7 @@ pub fn factory(grid: bool, state: Weak<Window>) -> gtk::SignalListItemFactory {
         let label = icon.next_sibling().and_downcast::<gtk::Label>().unwrap();
         let object = item.item().and_downcast::<glib::BoxedAnyObject>().unwrap();
         let entry = object.borrow::<Entry>();
+        mark_hidden(&row, entry.is_hidden());
         icon.set_opacity(1.0);
         label.set_opacity(1.0);
         let state = bind_state.upgrade();
@@ -275,4 +280,12 @@ fn load_preview(
             glib::timeout_future(std::time::Duration::from_millis(30)).await;
         }
     });
+}
+
+pub(super) fn mark_hidden(widget: &impl IsA<gtk::Widget>, hidden: bool) {
+    if hidden {
+        widget.add_css_class("hidden-file");
+    } else {
+        widget.remove_css_class("hidden-file");
+    }
 }

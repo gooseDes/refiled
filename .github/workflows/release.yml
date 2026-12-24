@@ -22,7 +22,7 @@ jobs:
     steps:
       - name: Install build dependencies
         run: |
-          pacman -Syu --noconfirm --needed git rust gtk4 libadwaita gettext gvfs ffmpeg poppler
+          pacman -Syu --noconfirm --needed 7zip bubblewrap git rust gtk4 libadwaita gettext gvfs ffmpeg poppler
           useradd --create-home --shell /bin/bash builder
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

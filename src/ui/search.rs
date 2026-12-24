@@ -68,6 +68,7 @@ impl Search {
             let path = title.next_sibling().and_downcast::<gtk::Label>().unwrap();
             let object = item.item().and_downcast::<glib::BoxedAnyObject>().unwrap();
             let entry = object.borrow::<Entry>();
+            super::views::mark_hidden(&row, entry.is_hidden());
             update_icon(&icon, &entry, 28);
             title.set_label(&entry.name());
             let location = entry
@@ -265,6 +266,64 @@ impl Window {
             self.update_files();
             self.reveal(&uri);
         }
+    }
+
+    pub fn select_items(&self, files: Vec<gio::File>) {
+        let Some(parent) = files.first().and_then(gio::File::parent) else {
+            return;
+        };
+        self.close_search(parent.equal(&self.current()));
+        self.navigate(parent);
+        if self.loader.borrow().is_some() {
+            self.pending_selection.replace(files);
+        } else {
+            self.reveal_selection(&files);
+        }
+    }
+
+    pub(super) fn reveal_selection(&self, files: &[gio::File]) {
+        let uris: std::collections::HashSet<_> = files.iter().map(gio::File::uri).collect();
+        if !self.show_hidden.get()
+            && self
+                .entries
+                .borrow()
+                .iter()
+                .any(|entry| entry.is_hidden() && uris.contains(&entry.uri()))
+        {
+            self.show_hidden.set(true);
+            if let Some(hidden) = self
+                .window
+                .upgrade()
+                .and_then(|window| window.lookup_action("hidden"))
+                .and_downcast::<gio::SimpleAction>()
+            {
+                hidden.set_state(&true.to_variant());
+            }
+            self.update_files();
+        }
+
+        if let Some(first) = files.iter().find(|file| {
+            self.entries
+                .borrow()
+                .iter()
+                .any(|entry| entry.file.equal(*file))
+        }) {
+            self.reveal(first.uri().as_str());
+        }
+        self.selection.unselect_all();
+        for position in 0..self.store.n_items() {
+            if entry_at(&self.store, position).is_some_and(|entry| uris.contains(&entry.uri())) {
+                self.selection.select_item(position, false);
+            }
+        }
+        let open = self.layout.borrow().open;
+        self.canvas.selected.replace(
+            uris.into_iter()
+                .map(|uri| uri.to_string())
+                .filter(|uri| open && self.canvas.entry(uri).is_some())
+                .collect(),
+        );
+        self.draw_canvas();
     }
 
     pub(super) fn reveal(&self, uri: &str) {

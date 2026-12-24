@@ -256,6 +256,7 @@ impl Window {
             let label = image.next_sibling().and_downcast::<gtk::Label>().unwrap();
             let object = item.item().and_downcast::<glib::BoxedAnyObject>().unwrap();
             let entry = object.borrow::<Entry>();
+            super::views::mark_hidden(&row, entry.is_hidden());
             update_icon(&image, &entry, 22);
             label.set_label(&entry.name());
         });

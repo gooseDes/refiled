@@ -1,3 +1,4 @@
+mod archive;
 mod bubble;
 mod canvas;
 mod clipboard;
@@ -5,6 +6,7 @@ mod context;
 mod conversion;
 mod copy_files;
 mod hero;
+mod kde_connect;
 mod motion;
 mod name_dialog;
 mod notes;
@@ -27,7 +29,7 @@ use canvas::Canvas;
 use gettextrs::gettext as tr;
 use gtk::{gdk, gio, glib};
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     rc::{Rc, Weak},
     time::Duration,
 };
@@ -36,6 +38,12 @@ use views::{entry_at, factory, scroller, status};
 struct History {
     folders: Vec<gio::File>,
     index: usize,
+}
+
+#[derive(Default)]
+pub struct Session {
+    data: OnceCell<Rc<RefCell<Data>>>,
+    archives: Rc<RefCell<Vec<archive::Archive>>>,
 }
 
 pub struct Window {
@@ -78,7 +86,9 @@ pub struct Window {
     list_icons: motion::IconMap,
     grid_icons: motion::IconMap,
     layout: RefCell<Layout>,
-    data: RefCell<Data>,
+    data: Rc<RefCell<Data>>,
+    archives: Rc<RefCell<Vec<archive::Archive>>>,
+    archive_notice: adw::Banner,
     save_timer: RefCell<Option<glib::SourceId>>,
     operations: operations::Operations,
     progress: gtk::ProgressBar,
@@ -88,10 +98,12 @@ pub struct Window {
     global_search_button: gtk::Button,
     local_search_button: gtk::Button,
     pending_reveal: RefCell<Option<String>>,
+    pending_selection: RefCell<Vec<gio::File>>,
     menu: gtk::MenuButton,
     bookmarks: gtk::Box,
     place_buttons: RefCell<Vec<(gio::File, glib::WeakRef<gtk::Button>)>>,
     devices: gtk::Box,
+    kde_connect: kde_connect::Integration,
     volume_monitor: gio::VolumeMonitor,
     bookmarks_monitor: Option<gio::FileMonitor>,
     bookmarks_loader: RefCell<Option<glib::JoinHandle<()>>>,
@@ -105,18 +117,22 @@ pub fn icon_button(icon: &str, tooltip: &str) -> gtk::Button {
 }
 
 impl Window {
-    pub fn open(app: &adw::Application) {
-        Self::open_at(app, gio::File::for_path(glib::home_dir()));
-    }
-
-    pub fn open_at(app: &adw::Application, folder: gio::File) {
-        let css = gtk::CssProvider::new();
-        css.load_from_string(include_str!("style.css"));
-        gtk::style_context_add_provider_for_display(
-            &gdk::Display::default().unwrap(),
-            &css,
-            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-        );
+    pub fn open_at(app: &adw::Application, session: &Session, folder: gio::File) -> Rc<Self> {
+        let mut load_error = None;
+        let data = session.data.get_or_init(|| {
+            let css = gtk::CssProvider::new();
+            css.load_from_string(include_str!("style.css"));
+            gtk::style_context_add_provider_for_display(
+                &gdk::Display::default().unwrap(),
+                &css,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+            let data = Data::load_state().unwrap_or_else(|error| {
+                load_error = Some(error);
+                Data::default()
+            });
+            Rc::new(RefCell::new(data))
+        });
         let window = adw::ApplicationWindow::builder()
             .application(app)
             .title(tr("Refiled"))
@@ -215,6 +231,8 @@ impl Window {
         content.set_hexpand(true);
         content.append(&header);
         let search = search::Search::new();
+        let archive_notice = adw::Banner::new(&tr("Archive preview. Copy files out to edit them."));
+        content.append(&archive_notice);
         content.append(&search.revealer);
         let canvas = Canvas::new();
         let panes = gtk::Paned::new(gtk::Orientation::Horizontal);
@@ -272,10 +290,6 @@ impl Window {
         window.set_content(Some(&toasts));
 
         let store = gio::ListStore::new::<glib::BoxedAnyObject>();
-        let (data, load_error) = match Data::load_state() {
-            Ok(data) => (data, None),
-            Err(error) => (Data::default(), Some(error)),
-        };
         let state = Rc::new_cyclic(|weak| Self {
             window: window.downgrade(),
             weak: weak.clone(),
@@ -305,7 +319,7 @@ impl Window {
             forward,
             view_button,
             toasts,
-            show_hidden: Cell::new(data.show_hidden),
+            show_hidden: Cell::new(data.borrow().show_hidden),
             canvas,
             canvas_button,
             body,
@@ -319,7 +333,9 @@ impl Window {
             list_icons: motion::IconMap::default(),
             grid_icons: motion::IconMap::default(),
             layout: RefCell::new(Layout::default()),
-            data: RefCell::new(data),
+            data: data.clone(),
+            archives: session.archives.clone(),
+            archive_notice,
             save_timer: RefCell::new(None),
             operations: operations::Operations::default(),
             progress,
@@ -329,9 +345,11 @@ impl Window {
             global_search_button,
             local_search_button,
             pending_reveal: RefCell::new(None),
+            pending_selection: RefCell::new(Vec::new()),
             menu,
             bookmarks: gtk::Box::new(gtk::Orientation::Vertical, 2),
             devices: gtk::Box::new(gtk::Orientation::Vertical, 2),
+            kde_connect: kde_connect::Integration::new(),
             volume_monitor: gio::VolumeMonitor::get(),
             bookmarks_monitor: places::bookmark_monitor(),
             bookmarks_loader: RefCell::new(None),
@@ -382,6 +400,16 @@ impl Window {
             }
         });
         window.add_action(&location);
+        let select = gio::SimpleAction::new("select-items", Some(glib::VariantTy::STRING_ARRAY));
+        let weak = state.weak.clone();
+        select.connect_activate(move |_, value| {
+            if let Some(state) = weak.upgrade()
+                && let Some(uris) = value.and_then(glib::Variant::get::<Vec<String>>)
+            {
+                state.select_items(uris.iter().map(|uri| gio::File::for_uri(uri)).collect());
+            }
+        });
+        window.add_action(&select);
         state.setup_path_editor();
         state.setup_file_clipboard();
         state.setup_shortcuts();
@@ -392,6 +420,7 @@ impl Window {
         if let Some(error) = load_error {
             state.toast(&format!("{}: {error}", tr("Could not read saved settings")));
         }
+        state
     }
 
     fn setup(&self) {
@@ -570,10 +599,14 @@ impl Window {
     }
 
     fn open_location(&self) {
+        self.pending_selection.borrow_mut().clear();
         self.grid_layout.take();
         self.close_path_editor();
         self.close_search(false);
         let folder = self.current();
+        let archived = self.archive_contains(&folder);
+        self.archive_notice.set_revealed(archived);
+        self.canvas_button.set_visible(!archived);
         self.highlight_current_place(&folder);
         let history = self.history.borrow();
         self.back.set_sensitive(history.index > 0);
@@ -652,7 +685,7 @@ impl Window {
             segment = if file.equal(&home) {
                 None
             } else {
-                file.parent()
+                self.parent_location(&file)
             };
             path.push(file);
         }
@@ -777,6 +810,10 @@ impl Window {
                             if let Some(uri) = state.pending_reveal.take() {
                                 state.reveal(&uri);
                             }
+                            let selection = state.pending_selection.take();
+                            if !selection.is_empty() {
+                                state.reveal_selection(&selection);
+                            }
                         }
                         Err(error) => {
                             if loading {
@@ -825,6 +862,9 @@ impl Window {
     }
 
     fn schedule_save(&self) {
+        if self.in_archive() {
+            return;
+        }
         self.data.borrow_mut().folders.insert(
             self.current().uri().to_string(),
             self.layout.borrow().clone(),
@@ -881,6 +921,8 @@ impl Window {
     fn open_entry(&self, entry: &Entry) {
         if entry.is_folder() {
             self.navigate(entry.file.clone());
+        } else if archive::supported(entry) && !self.in_trash() {
+            self.open_archive(entry.file.clone(), None);
         } else {
             self.launch_file(&entry.file, false);
         }

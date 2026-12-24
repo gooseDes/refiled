@@ -89,7 +89,7 @@ impl Window {
                 (gdk::Key::Left, mods) if mods == alt => state.step(-1),
                 (gdk::Key::Right, mods) if mods == alt => state.step(1),
                 (gdk::Key::Up, mods) if mods == alt => {
-                    if let Some(parent) = state.current().parent() {
+                    if let Some(parent) = state.parent_location(&state.current()) {
                         state.navigate(parent);
                     }
                 }

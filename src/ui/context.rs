@@ -1,6 +1,7 @@
 use super::{
     Window,
     conversion::{self, Format},
+    kde_connect::Device,
     notes::NoteRequest,
     operations::Job,
 };
@@ -23,7 +24,8 @@ enum Command {
     Trash(Vec<gio::File>),
     Rename(gio::File),
     Restore(Entry),
-    ConvertTo(gio::File, Vec<Format>),
+    Submenu(Vec<(String, Command)>),
+    Share(Device, Vec<gio::File>),
     Convert(gio::File, Format),
 }
 
@@ -44,7 +46,8 @@ impl Command {
             Self::Rename(file) => state.rename_item(file.clone()),
             Self::Restore(entry) => state.restore(entry),
             Self::Convert(file, format) => state.enqueue(Job::Convert(file.clone(), *format)),
-            Self::ConvertTo(..) => unreachable!("format selection opens the menu's next page"),
+            Self::Share(device, files) => state.share_with_kde(device.clone(), files.clone()),
+            Self::Submenu(..) => unreachable!("a submenu opens another menu page"),
         }
     }
 }
@@ -85,6 +88,7 @@ impl Window {
         canvas: bool,
     ) {
         let file = entry.file.clone();
+        let archived = self.archive_contains(&file);
         let mut sections = Vec::new();
         if self.in_trash() {
             sections.push(vec![(tr("Restore"), Command::Restore(entry.clone()))]);
@@ -93,21 +97,52 @@ impl Window {
             if !entry.is_folder() {
                 open.push((tr("Open With…"), Command::OpenWith(file.clone())));
             }
-            let formats = conversion::formats(entry);
+            let formats = if archived {
+                Vec::new()
+            } else {
+                conversion::formats(entry)
+            };
             if !formats.is_empty() {
-                open.push((tr("Convert To…"), Command::ConvertTo(file.clone(), formats)));
+                open.push((
+                    tr("Convert To…"),
+                    Command::Submenu(
+                        formats
+                            .into_iter()
+                            .map(|format| (format.label(), Command::Convert(file.clone(), format)))
+                            .collect(),
+                    ),
+                ));
             }
             let files = self.context_files(entry, canvas);
+            if !archived
+                && entry.info.file_type() == gio::FileType::Regular
+                && files.iter().all(gio::File::is_native)
+            {
+                let devices = self.kde_share_devices();
+                if !devices.is_empty() {
+                    open.push((
+                        tr("Send to Device…"),
+                        Command::Submenu(
+                            devices
+                                .into_iter()
+                                .map(|device| {
+                                    (device.name.clone(), Command::Share(device, files.clone()))
+                                })
+                                .collect(),
+                        ),
+                    ));
+                }
+            }
             sections.push(open);
-            let mut actions = vec![
-                (tr("Cut"), Command::Clipboard(files.clone(), true)),
-                (tr("Copy"), Command::Clipboard(files, false)),
-            ];
-            actions.push((tr("Rename…"), Command::Rename(file.clone())));
+            let mut actions = vec![(tr("Copy"), Command::Clipboard(files.clone(), false))];
+            if !archived {
+                actions.insert(0, (tr("Cut"), Command::Clipboard(files, true)));
+                actions.push((tr("Rename…"), Command::Rename(file.clone())));
+            }
             sections.push(actions);
         }
         let mut last = vec![(tr("Properties"), Command::Properties(file.clone()))];
-        if !self.in_trash() {
+        if !self.in_trash() && !archived {
             last.push((
                 tr("Move to Trash"),
                 Command::Trash(self.context_files(entry, canvas)),
@@ -120,9 +155,9 @@ impl Window {
     pub(super) fn empty_menu(&self, widget: &gtk::Widget, x: f64, y: f64, canvas: Option<Point>) {
         let folder = self.current();
         let mut sections = Vec::new();
-        let in_trash = self.in_trash();
+        let writable = !self.in_trash() && !self.in_archive();
         let mut create = Vec::new();
-        if !in_trash {
+        if writable {
             create.extend([
                 (tr("New File…"), Command::New(false)),
                 (tr("New Folder…"), Command::New(true)),
@@ -134,7 +169,7 @@ impl Window {
         if !create.is_empty() {
             sections.push(create);
         }
-        if !in_trash {
+        if writable {
             let mut actions = Vec::new();
             if folder.is_native() {
                 actions.push((tr("Open in Terminal"), Command::Terminal));
@@ -190,31 +225,28 @@ impl Window {
             }
             for (label, command) in commands {
                 let button = context_button(&label);
-                if let Command::ConvertTo(file, formats) = command {
+                if let Command::Submenu(choices) = command {
                     let options = gtk::Box::new(gtk::Orientation::Vertical, 2);
                     let back = context_button(&tr("Back"));
                     options.append(&back);
                     options.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-                    let formats_list = gtk::Box::new(gtk::Orientation::Vertical, 2);
-                    let scroll = super::views::scroller(&formats_list);
+                    let choices_list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+                    let scroll = super::views::scroller(&choices_list);
                     scroll.set_max_content_height(320);
                     scroll.set_propagate_natural_height(true);
                     options.append(&scroll);
-                    for format in formats {
-                        let choice = context_button(&format.label());
-                        self.connect_command(
-                            &choice,
-                            &popover,
-                            Command::Convert(file.clone(), format),
-                        );
-                        formats_list.append(&choice);
+                    for (label, command) in choices {
+                        let choice = context_button(&label);
+                        self.connect_command(&choice, &popover, command);
+                        choices_list.append(&choice);
                     }
-                    pages.add_named(&options, Some("formats"));
+                    pages.add_child(&options);
                     let stack = pages.downgrade();
-                    let first = formats_list.first_child().map(|button| button.downgrade());
+                    let target = options.downgrade();
+                    let first = choices_list.first_child().map(|button| button.downgrade());
                     button.connect_clicked(move |_| {
-                        if let Some(stack) = stack.upgrade() {
-                            stack.set_visible_child_name("formats");
+                        if let (Some(stack), Some(target)) = (stack.upgrade(), target.upgrade()) {
+                            stack.set_visible_child(&target);
                             if let Some(first) = first.as_ref().and_then(glib::WeakRef::upgrade) {
                                 first.grab_focus();
                             }
@@ -254,6 +286,9 @@ impl Window {
     }
 
     pub(super) fn open_terminal(&self) {
+        if self.in_archive() {
+            return;
+        }
         let Some(directory) = self.current().path() else {
             return;
         };

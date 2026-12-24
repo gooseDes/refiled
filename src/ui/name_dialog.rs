@@ -11,7 +11,7 @@ enum NameRequest {
 
 impl Window {
     pub(super) fn new_item(&self, folder: bool) {
-        if !self.in_trash() {
+        if !self.in_trash() && !self.in_archive() {
             self.name_dialog(NameRequest::Create {
                 parent: self.current(),
                 folder,
@@ -20,7 +20,7 @@ impl Window {
     }
 
     pub(super) fn rename_item(&self, file: gio::File) {
-        if !file.uri().starts_with("trash:") {
+        if !file.uri().starts_with("trash:") && !self.archive_contains(&file) {
             let folder = self
                 .entries
                 .borrow()
