@@ -14,7 +14,8 @@ if (( EUID == 0 )); then
 fi
 
 package_id=$(cargo pkgid --locked)
-version=${package_id##*@}
+package_ref=${package_id##*#}
+version=${package_ref##*@}
 app_id=local.refiled.Refiled
 target=x86_64-unknown-linux-gnu
 target_dir="$project_dir/target/arch"
@@ -24,8 +25,11 @@ trap 'rm -rf -- "$stage"' EXIT
 mkdir -p "$destination" "$stage/out" "$stage/build"
 
 # Compile project code for baseline x86-64 even on tuned Arch derivatives.
-CARGO_ENCODED_RUSTFLAGS=$'-C\x1ftarget-cpu=x86-64' \
-    cargo build --locked --release --target "$target" --target-dir "$target_dir"
+export CARGO_ENCODED_RUSTFLAGS=$'-C\x1ftarget-cpu=x86-64'
+if [[ ${1:-} == --test ]]; then
+    cargo test --locked --release --target "$target" --target-dir "$target_dir"
+fi
+cargo build --locked --release --target "$target" --target-dir "$target_dir"
 binary="$target_dir/$target/release/refiled"
 glibc=$(objdump -T "$binary" | awk 'match($0, /\(GLIBC_[0-9.]+\)/) {
     print substr($0, RSTART + 7, RLENGTH - 8)

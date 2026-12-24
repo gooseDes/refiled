@@ -26,7 +26,7 @@ jobs:
       - name: Test and build
         run: |
           chown -R builder:builder .
-          runuser -u builder -- bash -e -c 'cargo test --locked && ./packaging/arch/build.sh'
+          runuser -u builder -- ./packaging/arch/build.sh --test
       - name: Test package installation
         run: |
           pacman -U --noconfirm dist/arch/refiled-bin-*.pkg.tar.zst
@@ -53,9 +53,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Test and build
-        run: |
-          cargo test --locked
-          ./packaging/debian/build.sh
+        run: ./packaging/debian/build.sh --test
       - name: Test package installation
         run: |
           apt-get install -y --no-install-recommends ./dist/debian/refiled_*_amd64.deb
