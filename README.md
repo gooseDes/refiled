@@ -7,15 +7,30 @@ Refiled is a Linux file manager with a list, a grid, and an optional spatial can
 
 ## Install
 
-Download the package for your distribution from [GitHub Releases](https://github.com/gooseDes/refiled/releases/latest). The release includes a `SHA256SUMS` file for both packages. Replace the version in the following commands with the version you downloaded.
-
 **Arch Linux and compatible distributions (x86-64)**
+
+Connect the signed Pacman repository once, then install Refiled.
+
+```sh
+installer=$(mktemp)
+if curl -fsSL https://raw.githubusercontent.com/gooseDes/refiled/main/packaging/arch/setup-pacman.sh -o "$installer" &&
+   sudo bash "$installer"; then
+  sudo pacman -Syu refiled-bin
+fi
+rm -- "$installer"
+```
+
+Refiled then updates with the rest of your system when you run `sudo pacman -Syu`. The setup script verifies the repository with a pinned public key and adds the `[refiled]` entry to Pacman.
+
+For a one-time installation, download the Arch package from [GitHub Releases](https://github.com/gooseDes/refiled/releases/latest) and use its filename.
 
 ```sh
 sudo pacman -U ./refiled-bin-0.2.0-1-x86_64.pkg.tar.zst
 ```
 
 **Debian 13 (amd64)**
+
+Download the `.deb` from [GitHub Releases](https://github.com/gooseDes/refiled/releases/latest) and use its filename.
 
 ```sh
 sudo apt install ./refiled_0.2.0-1_amd64.deb
@@ -48,7 +63,9 @@ Install a current Rust toolchain before running the Debian build. The `.deb` is 
 
 ### Publish a release
 
-Update the version in `Cargo.toml` and refresh `Cargo.lock`. Commit the changes and push a matching tag such as `v0.2.0`. [GitHub Actions](https://github.com/gooseDes/refiled/actions/workflows/release.yml) tests both builds and package installations. When both jobs pass for a tag, Actions publishes the two packages and their checksums to GitHub Releases.
+Update the version in `Cargo.toml` and refresh `Cargo.lock`. Commit the changes and push a matching tag such as `v0.2.0`. [GitHub Actions](https://github.com/gooseDes/refiled/actions/workflows/release.yml) tests both builds and package installations. When both jobs pass for a tag, Actions publishes the two packages and their checksums to GitHub Releases. It then downloads the published Arch package, checks its SHA-256, and signs the package and indexes for the Pacman repository on the `pacman` branch.
+
+To resync the latest release, run the [Pacman repository workflow](https://github.com/gooseDes/refiled/actions/workflows/pacman.yml) manually on `main`. It uses the repository's `REFILED_PACMAN_SIGNING_KEY` Actions secret. If the signing key changes, update the checked-in public key and the installer fingerprint, publish a new version, and have users rerun the updated installer.
 
 ## Run from source
 

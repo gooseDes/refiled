@@ -99,3 +99,12 @@ jobs:
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
             --verify-tag --generate-notes --title "Refiled $GITHUB_REF_NAME" \
             "${arch[@]}" "${deb[@]}" SHA256SUMS
+
+  pacman:
+    name: Update Pacman repository
+    needs: release
+    permissions:
+      contents: write
+    uses: ./.github/workflows/pacman.yml
+    secrets:
+      REFILED_PACMAN_SIGNING_KEY: ${{ secrets.REFILED_PACMAN_SIGNING_KEY }}
