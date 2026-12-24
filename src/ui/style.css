@@ -1,0 +1,109 @@
+.navigation-sidebar { padding: 8px; }
+.place { padding: 8px 10px; }
+.place.current-place {
+  background-color: alpha(var(--sidebar-fg-color, @theme_fg_color), 0.11);
+  border-radius: 8px;
+}
+.breadcrumbs {
+  background-color: alpha(var(--headerbar-fg-color, @theme_fg_color), 0.09);
+  border-radius: 10px;
+  padding: 0 3px;
+  min-height: 34px;
+}
+.path-parent, .path-menu > button { min-width: 0; min-height: 28px; padding: 0 8px; }
+.path-menu:not(:hover) > button {
+  background: transparent;
+  box-shadow: none;
+  border-color: transparent;
+}
+.path-parent { color: alpha(var(--headerbar-fg-color, @theme_fg_color), 0.66); }
+.path-parent:hover { color: var(--headerbar-fg-color, @theme_fg_color); }
+.path-current { padding: 0 8px; }
+.path-divider { padding: 0 3px; }
+.file-row { padding: 6px 12px; min-height: 28px; }
+.file-tile { padding: 14px 6px; min-width: 92px; }
+.workspace { background-color: var(--view-bg-color, @theme_base_color); }
+.canvas-item { border-radius: 9px; padding: 4px; }
+.canvas-item.selected { background-color: alpha(var(--accent-color, @theme_selected_bg_color), 0.22); }
+.canvas-drop-edge, .rubberband {
+  background-color: alpha(var(--accent-color, @theme_selected_bg_color), 0.22);
+  border: 1px solid var(--accent-color, @theme_selected_bg_color);
+  border-radius: 6px;
+}
+.operation-progress, .folder-bubble {
+  background-color: var(--popover-bg-color, @theme_bg_color);
+  color: var(--popover-fg-color, @theme_fg_color);
+  border: 1px solid var(--border-color, @borders);
+  border-radius: 12px;
+  padding: 8px;
+}
+.folder-bubble { padding: 12px; }
+.canvas-item.canvas-target {
+  background-color: alpha(var(--accent-color, @theme_selected_bg_color), 0.35);
+  outline: 2px solid var(--accent-color, @theme_selected_bg_color);
+  outline-offset: -2px;
+}
+.search-controls { padding: 8px 12px; }
+.search-status { padding: 8px 12px; }
+.search-result { padding: 9px 12px; }
+.sidebar-heading { padding: 14px 10px 4px; font-weight: bold; }
+
+.place, .canvas-item {
+  transition: background-color 155ms ease-out, box-shadow 180ms ease-out;
+}
+.file-row, .file-tile {
+  transition: opacity 145ms ease-out;
+}
+.file-row.native-drag, .file-tile.native-drag { opacity: 0.43; }
+.canvas-item.lifted {
+  background-color: alpha(var(--view-bg-color, @theme_base_color), 0.94);
+  box-shadow: 0 5px 14px alpha(var(--view-fg-color, @theme_fg_color), 0.16);
+}
+.folder-bubble {
+  box-shadow: 0 9px 26px alpha(var(--view-fg-color, @theme_fg_color), 0.22);
+}
+
+.path-spacer { min-width: 0; padding: 0; }
+.path-spacer:hover { background: transparent; }
+.path-editor { border-radius: 10px; }
+.path-editor entry { min-height: 32px; }
+.path-popup > contents {
+  padding: 4px 0;
+  border-radius: 10px;
+  background-color: var(--popover-bg-color, @theme_bg_color);
+  color: var(--popover-fg-color, @theme_fg_color);
+}
+.path-suggestions { background: transparent; }
+.path-suggestions row { min-height: 25px; padding: 0 10px; }
+
+.cut-item > image {
+  outline: 2px dashed alpha(currentColor, 0.42);
+  outline-offset: -1px;
+  border-radius: 6px;
+  opacity: 0.55;
+}
+.bookmark-target { min-height: 34px; border-radius: 8px; }
+.bookmark-target.bookmark-hover, .return-drop {
+  outline: 2px solid var(--accent-color, @theme_selected_bg_color);
+  outline-offset: -2px;
+  background-color: alpha(var(--accent-color, @theme_selected_bg_color), 0.12);
+}
+
+.properties-sheet { padding: 12px 28px 25px; }
+.property-icon { margin: 4px 0 6px; padding: 9px; border-radius: 8px; }
+.property-date { padding: 4px 6px; }
+.file-context-menu { min-width: 164px; }
+.file-context-action { padding: 4px 10px; }
+.file-context-menu separator { margin: 2px 4px; }
+
+.name-dialog-content { padding: 24px 14px 22px; }
+.name-dialog-submit { min-width: 88px; min-height: 36px; border-radius: 999px; }
+.canvas-note {
+  border-radius: 9px;
+  background-color: mix(var(--view-bg-color, @theme_base_color), #e5b649, 0.22);
+  color: var(--view-fg-color, @theme_fg_color);
+  border: 1px solid alpha(#b4862c, 0.45);
+}
+.canvas-note > label { padding: 9px 11px; }
+.note-dialog-content { padding: 8px 16px 18px; }
+.note-input { border: 1px solid var(--border-color, @borders); border-radius: 8px; }

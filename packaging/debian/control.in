@@ -1,0 +1,17 @@
+Source: refiled
+Section: utils
+Priority: optional
+Maintainer: Goose Des <gooseDes@users.noreply.github.com>
+
+Package: refiled
+Architecture: any
+Section: utils
+Priority: optional
+Maintainer: Goose Des <gooseDes@users.noreply.github.com>
+Depends: @SHLIBS@, ffmpeg, gvfs, poppler-utils
+Suggests: pandoc, libreoffice
+Homepage: https://github.com/gooseDes/refiled
+Description: File manager with a spatial canvas
+ Refiled lets you browse files in a list or grid and arrange them on a
+ persistent canvas for each folder. It also provides previews, notes, file
+ search, and conversions from the context menu.

@@ -1,0 +1,199 @@
+use crate::files::Entry;
+use gtk::{gdk, gdk_pixbuf as pixbuf, gio, glib, prelude::*};
+use std::{ffi::OsStr, time::Duration};
+
+const MAX_IMAGE_BYTES: i64 = 64 * 1024 * 1024;
+const PREVIEW_SIZE: i32 = 128;
+
+pub(super) fn source_changed(previous: &Entry, next: &Entry) -> bool {
+    previous.info.size() != next.info.size()
+        || previous.info.file_type() != next.info.file_type()
+        || previous.info.content_type() != next.info.content_type()
+        || previous.info.attribute_uint64("time::modified")
+            != next.info.attribute_uint64("time::modified")
+        || previous.info.attribute_uint32("time::modified-usec")
+            != next.info.attribute_uint32("time::modified-usec")
+        || cached(previous) != cached(next)
+}
+
+fn cached(entry: &Entry) -> Option<gio::File> {
+    entry
+        .info
+        .attribute_byte_string("thumbnail::path")
+        .filter(|_| entry.info.boolean("thumbnail::is-valid"))
+        .map(gio::File::for_path)
+}
+
+pub(super) fn available(entry: &Entry) -> bool {
+    entry.info.file_type() == gio::FileType::Regular
+        && (cached(entry).is_some()
+            || (entry.file.is_native()
+                && entry.info.content_type().is_some_and(|mime| {
+                    mime == "application/pdf"
+                        || mime.starts_with("audio/")
+                        || mime.starts_with("video/")
+                        || (mime.starts_with("image/") && entry.info.size() <= MAX_IMAGE_BYTES)
+                })))
+}
+
+pub(super) async fn load(entry: &Entry, canvas: bool) -> Option<pixbuf::Pixbuf> {
+    if entry.info.file_type() != gio::FileType::Regular {
+        return None;
+    }
+    let size = if canvas { PREVIEW_SIZE } else { 64 };
+    if let Some(file) = cached(entry)
+        && let Ok(stream) = file.read_future(glib::Priority::LOW).await
+        && let Some(preview) = decode(&stream, size).await
+    {
+        return Some(preview);
+    }
+
+    let content = entry.info.content_type()?;
+    let path = entry.file.path()?;
+    let direct = if canvas {
+        content.starts_with("image/") && entry.info.size() <= MAX_IMAGE_BYTES
+    } else {
+        entry.info.size() <= 12 * 1024 * 1024
+            && matches!(
+                content.as_str(),
+                "image/jpeg" | "image/png" | "image/webp" | "image/gif"
+            )
+    };
+    if direct
+        && let Ok(stream) = entry.file.read_future(glib::Priority::LOW).await
+        && let Some(preview) = decode(&stream, size).await
+    {
+        return Some(preview);
+    }
+    if !canvas {
+        return None;
+    }
+
+    let size = PREVIEW_SIZE.to_string();
+    let (program, args): (&str, Vec<&OsStr>) = if content == "application/pdf" {
+        (
+            "pdftoppm",
+            [
+                "-f",
+                "1",
+                "-l",
+                "1",
+                "-singlefile",
+                "-scale-to",
+                &size,
+                "-png",
+            ]
+            .into_iter()
+            .map(OsStr::new)
+            .chain([path.as_os_str()])
+            .collect(),
+        )
+    } else if content.starts_with("video/")
+        || content.starts_with("audio/")
+        || (content.starts_with("image/") && entry.info.size() <= MAX_IMAGE_BYTES)
+    {
+        let scale = format!("scale={size}:{size}:force_original_aspect_ratio=decrease");
+        let flags = [
+            "-nostdin",
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-i",
+        ];
+        let stream = if content.starts_with("video/") {
+            "0:V:0"
+        } else {
+            "0:v:0"
+        };
+        let options = [
+            "-map",
+            stream,
+            "-an",
+            "-frames:v",
+            "1",
+            "-vf",
+            &scale,
+            "-threads",
+            "1",
+            "-c:v",
+            "png",
+            "-f",
+            "image2pipe",
+            "pipe:1",
+        ];
+        return preview_command(
+            "ffmpeg",
+            flags
+                .into_iter()
+                .map(OsStr::new)
+                .chain([path.as_os_str()])
+                .chain(options.into_iter().map(OsStr::new)),
+        )
+        .await;
+    } else {
+        return None;
+    };
+    preview_command(program, args).await
+}
+
+async fn decode(stream: &impl IsA<gio::InputStream>, size: i32) -> Option<pixbuf::Pixbuf> {
+    let image = pixbuf::Pixbuf::from_stream_at_scale_future(stream, size, size, true)
+        .await
+        .ok()?;
+    Some(image.apply_embedded_orientation().unwrap_or(image))
+}
+
+async fn preview_command<'a>(
+    program: &str,
+    args: impl IntoIterator<Item = &'a OsStr>,
+) -> Option<pixbuf::Pixbuf> {
+    let program = glib::find_program_in_path(program)?;
+    let mut owned = vec![program.into_os_string()];
+    owned.extend(args.into_iter().map(OsStr::to_os_string));
+    let argv: Vec<_> = owned.iter().map(|arg| arg.as_os_str()).collect();
+    let process = gio::Subprocess::newv(
+        &argv,
+        gio::SubprocessFlags::STDOUT_PIPE | gio::SubprocessFlags::STDERR_SILENCE,
+    )
+    .ok()?;
+    // The worker may be waiting on damaged or slow media.
+    let child = process.clone();
+    let timeout = glib::timeout_future(Duration::from_secs(6));
+    let timer = glib::spawn_future_local(async move {
+        timeout.await;
+        child.force_exit();
+    });
+    let result = process.communicate_future(None).await;
+    timer.abort();
+    let (Some(bytes), _) = result.ok()? else {
+        return None;
+    };
+    if !process.is_successful() || bytes.is_empty() {
+        return None;
+    }
+    decode(&gio::MemoryInputStream::from_bytes(&bytes), PREVIEW_SIZE).await
+}
+
+pub(super) fn show(icon: &gtk::Image, preview: &pixbuf::Pixbuf, size: i32) {
+    let ratio = f64::from(size) / f64::from(preview.width().max(preview.height()));
+    let width = (f64::from(preview.width()) * ratio).round().max(1.0) as i32;
+    let height = (f64::from(preview.height()) * ratio).round().max(1.0) as i32;
+    let Some(scaled) = preview.scale_simple(width, height, pixbuf::InterpType::Bilinear) else {
+        return;
+    };
+    let Some(square) = pixbuf::Pixbuf::new(pixbuf::Colorspace::Rgb, true, 8, size, size) else {
+        return;
+    };
+    square.fill(0);
+    scaled.copy_area(
+        0,
+        0,
+        width,
+        height,
+        &square,
+        (size - width) / 2,
+        (size - height) / 2,
+    );
+    icon.set_paintable(Some(&gdk::Texture::for_pixbuf(&square)));
+}

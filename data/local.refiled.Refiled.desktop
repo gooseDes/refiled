@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=Refiled
+GenericName=File Manager
+Comment=Browse files and arrange them on a canvas
+Exec=refiled %u
+Icon=local.refiled.Refiled
+Terminal=false
+Type=Application
+Categories=System;FileTools;FileManager;GTK;
+MimeType=inode/directory;
+Keywords=files;folders;canvas;explorer;
+StartupNotify=true

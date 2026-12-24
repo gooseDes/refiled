@@ -1,0 +1,295 @@
+use super::{
+    Window,
+    conversion::{self, Format},
+    notes::NoteRequest,
+    operations::Job,
+};
+use crate::{files::Entry, storage::Point};
+use adw::prelude::*;
+use gettextrs::gettext as tr;
+use gtk::{gdk, gio, glib};
+
+enum Command {
+    New(bool),
+    NewNote(Point),
+    EditNote(String),
+    DeleteNote(String),
+    Paste,
+    Terminal,
+    Properties(gio::File),
+    Open(Entry),
+    OpenWith(gio::File),
+    Clipboard(Vec<gio::File>, bool),
+    Trash(Vec<gio::File>),
+    Rename(gio::File),
+    Restore(Entry),
+    ConvertTo(gio::File, Vec<Format>),
+    Convert(gio::File, Format),
+}
+
+impl Command {
+    fn activate(&self, state: &Window) {
+        match self {
+            Self::New(folder) => state.new_item(*folder),
+            Self::NewNote(position) => state.note_dialog(NoteRequest::Create(*position)),
+            Self::EditNote(id) => state.note_dialog(NoteRequest::Edit(id.clone())),
+            Self::DeleteNote(id) => state.delete_note(id),
+            Self::Paste => state.paste_files(),
+            Self::Terminal => state.open_terminal(),
+            Self::Properties(file) => state.show_properties(file.clone()),
+            Self::Open(entry) => state.open_entry(entry),
+            Self::OpenWith(file) => state.launch_file(file, true),
+            Self::Clipboard(files, cut) => state.put_on_clipboard(files.clone(), *cut),
+            Self::Trash(files) => state.enqueue(Job::Trash(files.clone())),
+            Self::Rename(file) => state.rename_item(file.clone()),
+            Self::Restore(entry) => state.restore(entry),
+            Self::Convert(file, format) => state.enqueue(Job::Convert(file.clone(), *format)),
+            Self::ConvertTo(..) => unreachable!("format selection opens the menu's next page"),
+        }
+    }
+}
+
+impl Window {
+    pub(super) fn setup_empty_menu(&self) {
+        let click = gtk::GestureClick::new();
+        click.set_button(3);
+        let weak = self.weak.clone();
+        click.connect_pressed(move |gesture, _, x, y| {
+            let (Some(state), Some(widget)) = (weak.upgrade(), gesture.widget()) else {
+                return;
+            };
+            if state.search.scope.get().is_some() {
+                return;
+            }
+            let mut picked = widget.pick(x, y, gtk::PickFlags::DEFAULT);
+            while let Some(child) = picked {
+                if child.has_css_class("file-row") || child.has_css_class("file-tile") {
+                    return;
+                }
+                if child == widget {
+                    break;
+                }
+                picked = child.parent();
+            }
+            state.empty_menu(&widget, x, y, None);
+        });
+        self.panel.add_controller(click);
+    }
+
+    pub(super) fn file_menu(
+        &self,
+        widget: &gtk::Widget,
+        entry: &Entry,
+        x: f64,
+        y: f64,
+        canvas: bool,
+    ) {
+        let file = entry.file.clone();
+        let mut sections = Vec::new();
+        if self.in_trash() {
+            sections.push(vec![(tr("Restore"), Command::Restore(entry.clone()))]);
+        } else {
+            let mut open = vec![(tr("Open"), Command::Open(entry.clone()))];
+            if !entry.is_folder() {
+                open.push((tr("Open With…"), Command::OpenWith(file.clone())));
+            }
+            let formats = conversion::formats(entry);
+            if !formats.is_empty() {
+                open.push((tr("Convert To…"), Command::ConvertTo(file.clone(), formats)));
+            }
+            let files = self.context_files(entry, canvas);
+            sections.push(open);
+            let mut actions = vec![
+                (tr("Cut"), Command::Clipboard(files.clone(), true)),
+                (tr("Copy"), Command::Clipboard(files, false)),
+            ];
+            actions.push((tr("Rename…"), Command::Rename(file.clone())));
+            sections.push(actions);
+        }
+        let mut last = vec![(tr("Properties"), Command::Properties(file.clone()))];
+        if !self.in_trash() {
+            last.push((
+                tr("Move to Trash"),
+                Command::Trash(self.context_files(entry, canvas)),
+            ));
+        }
+        sections.push(last);
+        self.show_commands(widget, x, y, sections);
+    }
+
+    pub(super) fn empty_menu(&self, widget: &gtk::Widget, x: f64, y: f64, canvas: Option<Point>) {
+        let folder = self.current();
+        let mut sections = Vec::new();
+        let in_trash = self.in_trash();
+        let mut create = Vec::new();
+        if !in_trash {
+            create.extend([
+                (tr("New File…"), Command::New(false)),
+                (tr("New Folder…"), Command::New(true)),
+            ]);
+        }
+        if let Some(position) = canvas {
+            create.push((tr("New Note…"), Command::NewNote(position)));
+        }
+        if !create.is_empty() {
+            sections.push(create);
+        }
+        if !in_trash {
+            let mut actions = Vec::new();
+            if folder.is_native() {
+                actions.push((tr("Open in Terminal"), Command::Terminal));
+            }
+            if self.can_paste_files() {
+                actions.push((tr("Paste"), Command::Paste));
+            }
+            if !actions.is_empty() {
+                sections.push(actions);
+            }
+        }
+        sections.push(vec![(tr("Properties"), Command::Properties(folder))]);
+        self.show_commands(widget, x, y, sections);
+    }
+
+    pub(super) fn note_menu(&self, widget: &gtk::Widget, x: f64, y: f64, id: String) {
+        self.show_commands(
+            widget,
+            x,
+            y,
+            vec![vec![
+                (tr("Edit Note…"), Command::EditNote(id.clone())),
+                (tr("Delete Note"), Command::DeleteNote(id)),
+            ]],
+        );
+    }
+
+    fn show_commands(
+        &self,
+        widget: &gtk::Widget,
+        x: f64,
+        y: f64,
+        sections: Vec<Vec<(String, Command)>>,
+    ) {
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        content.add_css_class("file-context-menu");
+        let pages = gtk::Stack::builder()
+            .transition_type(gtk::StackTransitionType::SlideLeftRight)
+            .transition_duration(140)
+            .vhomogeneous(false)
+            .interpolate_size(true)
+            .build();
+        pages.add_named(&content, Some("commands"));
+        let popover = gtk::Popover::builder()
+            .has_arrow(false)
+            .child(&pages)
+            .build();
+        popover.set_parent(widget);
+        popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        for (index, commands) in sections.into_iter().enumerate() {
+            if index > 0 {
+                content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+            }
+            for (label, command) in commands {
+                let button = context_button(&label);
+                if let Command::ConvertTo(file, formats) = command {
+                    let options = gtk::Box::new(gtk::Orientation::Vertical, 2);
+                    let back = context_button(&tr("Back"));
+                    options.append(&back);
+                    options.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+                    let formats_list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+                    let scroll = super::views::scroller(&formats_list);
+                    scroll.set_max_content_height(320);
+                    scroll.set_propagate_natural_height(true);
+                    options.append(&scroll);
+                    for format in formats {
+                        let choice = context_button(&format.label());
+                        self.connect_command(
+                            &choice,
+                            &popover,
+                            Command::Convert(file.clone(), format),
+                        );
+                        formats_list.append(&choice);
+                    }
+                    pages.add_named(&options, Some("formats"));
+                    let stack = pages.downgrade();
+                    let first = formats_list.first_child().map(|button| button.downgrade());
+                    button.connect_clicked(move |_| {
+                        if let Some(stack) = stack.upgrade() {
+                            stack.set_visible_child_name("formats");
+                            if let Some(first) = first.as_ref().and_then(glib::WeakRef::upgrade) {
+                                first.grab_focus();
+                            }
+                        }
+                    });
+                    let stack = pages.downgrade();
+                    let opener = button.downgrade();
+                    back.connect_clicked(move |_| {
+                        if let Some(stack) = stack.upgrade() {
+                            stack.set_visible_child_name("commands");
+                            if let Some(opener) = opener.upgrade() {
+                                opener.grab_focus();
+                            }
+                        }
+                    });
+                } else {
+                    self.connect_command(&button, &popover, command);
+                }
+                content.append(&button);
+            }
+        }
+        popover.connect_closed(|popover| popover.unparent());
+        popover.popup();
+    }
+
+    fn connect_command(&self, button: &gtk::Button, popover: &gtk::Popover, command: Command) {
+        let weak = self.weak.clone();
+        let popover = popover.downgrade();
+        button.connect_clicked(move |_| {
+            if let Some(popover) = popover.upgrade() {
+                popover.popdown();
+            }
+            if let Some(state) = weak.upgrade() {
+                command.activate(&state);
+            }
+        });
+    }
+
+    pub(super) fn open_terminal(&self) {
+        let Some(directory) = self.current().path() else {
+            return;
+        };
+        let candidates = [
+            "xdg-terminal-exec",
+            "kitty",
+            "foot",
+            "alacritty",
+            "kgx",
+            "gnome-terminal",
+            "konsole",
+            "xfce4-terminal",
+            "xterm",
+        ];
+        let Some(terminal) = candidates.into_iter().find_map(glib::find_program_in_path) else {
+            self.toast(&tr("No terminal emulator was found."));
+            return;
+        };
+        let launcher = gio::SubprocessLauncher::new(gio::SubprocessFlags::NONE);
+        launcher.set_cwd(&directory);
+        let mut args = vec![terminal.as_os_str()];
+        if terminal.ends_with("gnome-terminal") || terminal.ends_with("xfce4-terminal") {
+            args.extend([
+                std::ffi::OsStr::new("--working-directory"),
+                directory.as_os_str(),
+            ]);
+        }
+        if let Err(error) = launcher.spawn(&args) {
+            self.toast(&error.to_string());
+        }
+    }
+}
+
+fn context_button(label: &str) -> gtk::Button {
+    gtk::Button::builder()
+        .css_classes(["flat", "file-context-action"])
+        .child(&gtk::Label::builder().label(label).xalign(0.0).build())
+        .build()
+}

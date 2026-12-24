@@ -1,0 +1,99 @@
+name: Linux packages
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  arch:
+    name: Arch Linux (x86-64)
+    runs-on: ubuntu-24.04
+    container: archlinux:base-devel
+    steps:
+      - name: Install build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed git rust gtk4 libadwaita gettext gvfs ffmpeg poppler
+          useradd --create-home --shell /bin/bash builder
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test and build
+        run: |
+          chown -R builder:builder .
+          runuser -u builder -- bash -e -c 'cargo test --locked && ./packaging/arch/build.sh'
+      - name: Test package installation
+        run: |
+          pacman -U --noconfirm dist/arch/refiled-bin-*.pkg.tar.zst
+          pacman -Qk refiled-bin
+          desktop-file-validate /usr/share/applications/local.refiled.Refiled.desktop
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: arch-x86_64
+          path: dist/arch/refiled-bin-*.pkg.tar.zst
+          if-no-files-found: error
+
+  debian:
+    name: Debian 13 (amd64)
+    runs-on: ubuntu-24.04
+    container: rust:trixie
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends dpkg-dev gettext pkg-config libgtk-4-dev libadwaita-1-dev desktop-file-utils
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test and build
+        run: |
+          cargo test --locked
+          ./packaging/debian/build.sh
+      - name: Test package installation
+        run: |
+          apt-get install -y --no-install-recommends ./dist/debian/refiled_*_amd64.deb
+          dpkg --verify refiled
+          desktop-file-validate /usr/share/applications/local.refiled.Refiled.desktop
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: debian-amd64
+          path: dist/debian/refiled_*_amd64.deb
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [arch, debian]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          merge-multiple: true
+          path: packages
+      - name: Publish packages and checksums
+        working-directory: packages
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s nullglob
+          version=${GITHUB_REF_NAME#v}
+          arch=(refiled-bin-"$version"-*-x86_64.pkg.tar.zst)
+          deb=(refiled_"$version"-*_amd64.deb)
+          if (( ${#arch[@]} != 1 || ${#deb[@]} != 1 )); then
+            echo "::error::The release tag must match the version in Cargo.toml, and both packages must be present."
+            exit 1
+          fi
+          sha256sum -- "${arch[@]}" "${deb[@]}" > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes --title "Refiled $GITHUB_REF_NAME" \
+            "${arch[@]}" "${deb[@]}" SHA256SUMS

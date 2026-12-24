@@ -1,0 +1,14 @@
+/target/
+/dist/
+
+# Local design notes and sketch
+/codex-prompt.md
+/sketch.png
+
+# Local environment and editor files
+/.env
+/.env.*
+/.idea/
+/.vscode/
+*.swp
+.DS_Store

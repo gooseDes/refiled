@@ -1,0 +1,148 @@
+use super::{Window, operations::Job};
+use adw::prelude::*;
+use gtk::{gdk, glib};
+
+impl Window {
+    pub(super) fn setup_shortcuts(&self) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = self.weak.clone();
+        keys.connect_key_pressed(move |_, key, keycode, modifiers| {
+            let Some(state) = weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            let Some(window) = state.window.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            if window.visible_dialog().is_some() {
+                return glib::Propagation::Proceed;
+            }
+            let primary = gdk::ModifierType::CONTROL_MASK;
+            let shift = gdk::ModifierType::SHIFT_MASK;
+            let alt = gdk::ModifierType::ALT_MASK;
+            let modifiers = modifiers
+                & (primary
+                    | shift
+                    | alt
+                    | gdk::ModifierType::SUPER_MASK
+                    | gdk::ModifierType::META_MASK);
+            let focus = gtk::prelude::GtkWindowExt::focus(&window);
+            let editing = focus
+                .is_some_and(|focus| focus.is::<gtk::Editable>() || focus.is::<gtk::TextView>());
+            let key = if modifiers.contains(primary) {
+                shortcut_key(&gtk::prelude::WidgetExt::display(&window), key, keycode)
+            } else {
+                key
+            };
+            let action = match (key, modifiers) {
+                (gdk::Key::l, mods) if mods == primary => Some("edit-path"),
+                (gdk::Key::f, mods) if mods == primary => Some("search-folder"),
+                (gdk::Key::f, mods) if mods == primary | shift => Some("search-device"),
+                (gdk::Key::h, mods) if mods == primary && !editing => Some("hidden"),
+                (gdk::Key::d, mods) if mods == primary && !editing => Some("bookmark"),
+                (gdk::Key::z, mods) if mods == primary && !editing => Some("undo"),
+                _ => None,
+            };
+            if let Some(action) = action.and_then(|name| window.lookup_action(name)) {
+                action.activate(None);
+                return glib::Propagation::Stop;
+            }
+            if editing || state.search.scope.get().is_some() {
+                return glib::Propagation::Proceed;
+            }
+            let canvas = state.layout.borrow().open && state.canvas.has_focus();
+            match (key, modifiers) {
+                (gdk::Key::a, mods) if mods == primary => {
+                    if canvas {
+                        state.canvas.select_all();
+                        state.draw_canvas();
+                    } else {
+                        state.selection.select_all();
+                    }
+                }
+                (gdk::Key::c, mods) if mods == primary => {
+                    state.put_on_clipboard(state.selected_files(canvas), false)
+                }
+                (gdk::Key::x, mods) if mods == primary => {
+                    state.put_on_clipboard(state.selected_files(canvas), true)
+                }
+                (gdk::Key::v, mods) if mods == primary => state.paste_files(),
+                (gdk::Key::F2, mods) if mods.is_empty() => {
+                    if let [file] = state.selected_files(canvas).as_slice() {
+                        state.rename_item(file.clone());
+                    }
+                }
+                (gdk::Key::Delete | gdk::Key::KP_Delete, mods) if mods.is_empty() => {
+                    let files = state.selected_files(canvas);
+                    if !files.is_empty() && !state.in_trash() {
+                        state.enqueue(Job::Trash(files));
+                    }
+                }
+                (gdk::Key::F5, mods) if mods.is_empty() => state.load(false),
+                (gdk::Key::r, mods) if mods == primary => state.load(false),
+                (gdk::Key::n, mods) if mods == primary | shift => state.new_item(true),
+                (gdk::Key::n, mods) if mods == primary | alt => state.new_item(false),
+                (gdk::Key::t, mods) if mods == primary | shift => state.open_terminal(),
+                (gdk::Key::Left, mods) if mods == alt => state.step(-1),
+                (gdk::Key::Right, mods) if mods == alt => state.step(1),
+                (gdk::Key::Up, mods) if mods == alt => {
+                    if let Some(parent) = state.current().parent() {
+                        state.navigate(parent);
+                    }
+                }
+                (gdk::Key::Return | gdk::Key::KP_Enter, mods) if mods == alt => {
+                    let files = state.selected_files(canvas);
+                    if files.len() <= 1 {
+                        state.show_properties(
+                            files.into_iter().next().unwrap_or_else(|| state.current()),
+                        );
+                    }
+                }
+                _ => return glib::Propagation::Proceed,
+            }
+            glib::Propagation::Stop
+        });
+        window.add_controller(keys);
+    }
+}
+
+fn ascii_letter(key: gdk::Key) -> bool {
+    key.to_unicode()
+        .is_some_and(|value| value.is_ascii_alphabetic())
+}
+
+fn shortcut_key(display: &gdk::Display, key: gdk::Key, code: u32) -> gdk::Key {
+    let key = key.to_lower();
+    // Leave function/navigation keys and ordinary Latin layouts as delivered by GTK.
+    if key.to_unicode().is_none_or(|value| value.is_ascii()) {
+        return key;
+    }
+    if let Some(latin) = display.map_keycode(code).and_then(|entries| {
+        entries
+            .into_iter()
+            .map(|(_, value)| value.to_lower())
+            .find(|key| ascii_letter(*key))
+    }) {
+        return latin;
+    }
+
+    // Linux GDK/XKB hardware codes, for a keymap that has no Latin group.
+    match code {
+        27 => gdk::Key::r,
+        28 => gdk::Key::t,
+        38 => gdk::Key::a,
+        40 => gdk::Key::d,
+        41 => gdk::Key::f,
+        43 => gdk::Key::h,
+        46 => gdk::Key::l,
+        52 => gdk::Key::z,
+        53 => gdk::Key::x,
+        54 => gdk::Key::c,
+        55 => gdk::Key::v,
+        57 => gdk::Key::n,
+        _ => key,
+    }
+}
