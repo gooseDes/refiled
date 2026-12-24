@@ -5,8 +5,8 @@ pkgdesc='Linux file manager with a spatial canvas'
 arch=('@ARCH@')
 url='https://github.com/gooseDes/refiled'
 license=('MIT')
-depends=('cairo' 'ffmpeg' 'gcc-libs' 'gdk-pixbuf2' 'glib2>=2.72' 'glibc>=@GLIBC@'
-         'graphene' 'gtk4>=4.12' 'gvfs' 'libadwaita>=1.5' 'pango' 'poppler')
+depends=('cairo' 'ffmpeg' 'gdk-pixbuf2' 'glib2>=2.72' 'glibc>=@GLIBC@'
+         'graphene' 'gtk4>=4.12' 'gvfs' 'libadwaita>=1.5' 'libgcc' 'pango' 'poppler')
 optdepends=('pandoc-cli: documents, markup and e-books'
             'libreoffice-fresh: Office documents, spreadsheets and presentations'
             'libreoffice-still: alternative Office converter')
