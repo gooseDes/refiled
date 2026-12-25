@@ -126,7 +126,7 @@ impl Window {
         input.update_property(&[gtk::accessible::Property::Label(&tr("Note text"))]);
         let buffer = input.buffer();
         buffer.set_text(&initial);
-        let scroller = super::views::scroller(&input);
+        let scroller = self.scroller(&input);
         scroller.set_min_content_height(130);
         scroller.set_overflow(gtk::Overflow::Hidden);
         scroller.add_css_class("note-input");

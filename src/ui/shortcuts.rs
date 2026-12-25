@@ -31,6 +31,7 @@ impl Window {
                     | gdk::ModifierType::META_MASK);
             let focus = gtk::prelude::GtkWindowExt::focus(&window);
             let editing = focus
+                .as_ref()
                 .is_some_and(|focus| focus.is::<gtk::Editable>() || focus.is::<gtk::TextView>());
             let key = if modifiers.contains(primary) {
                 shortcut_key(&gtk::prelude::WidgetExt::display(&window), key, keycode)
@@ -47,6 +48,7 @@ impl Window {
                 _ => None,
             };
             if let Some(action) = action.and_then(|name| window.lookup_action(name)) {
+                state.clear_typeahead();
                 action.activate(None);
                 return glib::Propagation::Stop;
             }
@@ -54,6 +56,12 @@ impl Window {
                 return glib::Propagation::Proceed;
             }
             let canvas = state.layout.borrow().open && state.canvas.has_focus();
+            let in_menu = focus.is_some_and(|focus| {
+                focus.is::<gtk::Popover>() || focus.ancestor(gtk::Popover::static_type()).is_some()
+            });
+            if !in_menu && state.typeahead_key(key, modifiers, canvas) {
+                return glib::Propagation::Stop;
+            }
             match (key, modifiers) {
                 (gdk::Key::a, mods) if mods == primary => {
                     if canvas {
@@ -99,6 +107,13 @@ impl Window {
                         state.show_properties(
                             files.into_iter().next().unwrap_or_else(|| state.current()),
                         );
+                    }
+                }
+                (gdk::Key::Return | gdk::Key::KP_Enter, mods) if canvas && mods.is_empty() => {
+                    if let [file] = state.selected_files(true).as_slice()
+                        && let Some(entry) = state.canvas.entry(file.uri().as_str())
+                    {
+                        state.open_entry(&entry);
                     }
                 }
                 _ => return glib::Propagation::Proceed,

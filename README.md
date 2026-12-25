@@ -26,7 +26,7 @@ Refiled then updates with the rest of your system when you run `sudo pacman -Syu
 For a one-time installation, download the Arch package from [GitHub Releases](https://github.com/gooseDes/refiled/releases/latest) and use its filename.
 
 ```sh
-sudo pacman -U ./refiled-bin-0.3.0-1-x86_64.pkg.tar.zst
+sudo pacman -U ./refiled-bin-0.4.0-1-x86_64.pkg.tar.zst
 ```
 
 **Debian 13 (amd64)**
@@ -34,7 +34,7 @@ sudo pacman -U ./refiled-bin-0.3.0-1-x86_64.pkg.tar.zst
 Download the `.deb` from [GitHub Releases](https://github.com/gooseDes/refiled/releases/latest) and use its filename.
 
 ```sh
-sudo apt install ./refiled_0.3.0-1_amd64.deb
+sudo apt install ./refiled_0.4.0-1_amd64.deb
 ```
 
 Launch **Refiled** from the application menu, or run `refiled /path/to/folder`.
@@ -114,10 +114,14 @@ The project uses GTK 4.12+, libadwaita 1.5+, and GLib/GIO 2.72+. On another dist
 | Keep notes | Right-click the canvas background to create a note. Double-click a note to edit it. |
 | Convert a local file | Right-click a supported file and choose **Convert To…**. Refiled saves the result beside the source with a unique name. |
 | Inspect a folder | Click for a scrollable preview, double-click to enter, or press Esc to dismiss the preview. Drag an item from the preview to move it up into the current folder. |
-| Browse an archive | Double-click a local archive and enter its password if prompted. Open subfolders and use Copy and Paste to take files out. |
+| Browse an archive | Double-click a local archive to browse its contents. Refiled reads the archive listing first and decompresses the selected items when you open or copy them. |
+| Extract an archive | Right-click a local archive and choose **Extract Here** or **Extract To…**. Files already at the destination keep their names. When extracting beside an archive on the canvas, the new items appear around it. |
+| Sort files | Use **Sort files** in the toolbar to sort by name, modification date, size, or file type. Choose the direction and whether folders come first. Refiled remembers the choices for each folder. |
 | Use KDE Connect | Enable **Settings → KDE Connect** in Refiled's main menu. Right-click local files and choose **Send to Device…**, or click a paired device in the sidebar to browse its shared folders. |
 | Move items on disk | Drop or throw an item or selection toward a highlighted folder. Click a flying item to stop it. Ctrl+Z undoes the last group of moves. |
 | Edit the path | Click the empty part of the path bar or press Ctrl+L. Use the arrow keys to pick a suggestion, Tab to complete it, Enter to open the location, or Esc to leave the editor. |
+| Find by typing | Type the start of a name to select an item in the current folder, including items on the canvas. Use Up and Down to cycle through matches, Enter to open the selected item, or Esc to dismiss the query. |
+| Change scrolling behavior | Toggle **Smooth Scrolling** in the main menu under **Settings**. The setting applies to mouse-wheel scrolling and jumps to matching files. |
 | Search | Ctrl+F searches the current folder and its descendants. Ctrl+Shift+F searches the device and mounted drives. |
 | Rename or move to Trash | Press F2 to rename a selected item or Delete to move the selection to Trash. |
 | Create a file or folder | Ctrl+Alt+N creates a file and Ctrl+Shift+N creates a folder. Enter confirms the name and Esc closes the dialog. |
@@ -133,9 +137,11 @@ The canvas uses cached system thumbnails when present. It can also display image
 
 Conversion supports common image, video and audio formats, audio extraction, and individual video frames. Image-to-PDF uses the image as a single page. PDF export can render the first page as an image or SVG, or export the whole document as text or PostScript. Install Pandoc (`pandoc-cli` on Arch, `pandoc` on Debian) for additional document and e-book formats or LibreOffice for office documents, spreadsheets and presentations. The menu shows formats supported by the installed tools.
 
-Archive previews are read-only. Refiled uses 7-Zip and Bubblewrap to unpack local ZIP, 7z, RAR, TAR and related formats into a private runtime directory. Password-protected ZIP and 7z archives prompt for their password. RAR availability depends on the installed 7-Zip build. Debian provides its RAR add-on as `7zip-rar`.
+Archive previews are read-only. Refiled uses 7-Zip and Bubblewrap to read local ZIP, 7z, RAR, TAR and related formats. Selecting an item for opening or copying unpacks it into a private runtime directory. Compressed TAR files need an initial decompression pass to read the inner TAR listing, and solid archives may need to decode a larger block to extract one file. Preview and extraction keep regular files and directories. Password-protected ZIP and 7z archives prompt when their listing or selected content requires a password. RAR availability depends on the installed 7-Zip build. Debian provides its RAR add-on as `7zip-rar`.
 
 KDE Connect integration is off by default. Install KDE Connect and pair the devices there first. File browsing also needs SSHFS on the computer and the peer's filesystem sharing plugin with storage access granted. To send files, the peer must have its sharing plugin enabled.
+
+Large and remote folders display entries while they load and finish sorting after the scan. Remote files use icons for browsing. Press F5 to refresh after changing files on the connected device.
 
 ## Verify locally
 

@@ -1,7 +1,35 @@
 use gio::prelude::*;
 use gtk::{gio, glib};
 
-pub const ATTRIBUTES: &str = "standard::name,standard::display-name,standard::type,standard::icon,standard::is-hidden,standard::is-symlink,standard::size,standard::content-type,time::modified,time::modified-usec,thumbnail::path,thumbnail::is-valid,trash::orig-path";
+pub const ATTRIBUTES: &str = "standard::name,standard::display-name,standard::type,standard::is-hidden,standard::is-symlink,standard::size,standard::fast-content-type,time::modified,time::modified-usec,trash::orig-path";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SortField {
+    #[default]
+    Name,
+    Modified,
+    Size,
+    Type,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct SortOrder {
+    pub field: SortField,
+    pub descending: bool,
+    pub folders_first: bool,
+}
+
+impl Default for SortOrder {
+    fn default() -> Self {
+        Self {
+            field: SortField::Name,
+            descending: false,
+            folders_first: true,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Entry {
@@ -22,44 +50,171 @@ impl Entry {
         self.info.is_hidden()
     }
 
+    pub fn content_type(&self) -> Option<glib::GString> {
+        self.info
+            .attribute_string("standard::content-type")
+            .or_else(|| self.info.attribute_string("standard::fast-content-type"))
+    }
+
+    pub fn icon(&self) -> gio::Icon {
+        if self.is_folder() {
+            gio::ThemedIcon::new("folder").upcast()
+        } else {
+            self.content_type()
+                .map(|mime| gio::content_type_get_icon(&mime))
+                .unwrap_or_else(|| gio::ThemedIcon::new("text-x-generic").upcast())
+        }
+    }
+
     pub fn uri(&self) -> glib::GString {
         self.file.uri()
     }
 }
 
 pub async fn read_folder(folder: &gio::File) -> Result<Vec<Entry>, glib::Error> {
+    read_sorted_folder(folder, SortOrder::default()).await
+}
+
+pub async fn read_sorted_folder(
+    folder: &gio::File,
+    order: SortOrder,
+) -> Result<Vec<Entry>, glib::Error> {
+    let entries = scan_folder(folder, false, |_, _| {}).await?;
+    sort_entries(entries, order).await
+}
+
+pub async fn scan_folder(
+    folder: &gio::File,
+    remote: bool,
+    mut on_batch: impl FnMut(&[Entry], usize),
+) -> Result<Vec<Entry>, glib::Error> {
     let enumerator = folder
         .enumerate_children_future(
             ATTRIBUTES,
             gio::FileQueryInfoFlags::NONE,
-            glib::Priority::DEFAULT,
+            glib::Priority::LOW,
         )
         .await?;
     let mut entries = Vec::new();
     loop {
+        let first_new = entries.len();
+        let size = if remote && first_new == 0 {
+            32
+        } else if remote {
+            128
+        } else {
+            256
+        };
         let batch = enumerator
-            .next_files_future(256, glib::Priority::DEFAULT)
+            .next_files_future(size, glib::Priority::LOW)
             .await?;
         if batch.is_empty() {
             break;
         }
-        entries.extend(batch.into_iter().map(|info| Entry {
-            file: enumerator.child(&info),
-            info,
+        for info in batch {
+            let entry = Entry {
+                file: enumerator.child(&info),
+                info,
+            };
+            entries.push(entry);
+        }
+        on_batch(&entries, first_new);
+    }
+
+    Ok(entries)
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum SortValue {
+    Name,
+    Modified(u64, u32),
+    Size(i64),
+    Type(String),
+}
+
+pub async fn sort_entries(
+    entries: Vec<Entry>,
+    order: SortOrder,
+) -> Result<Vec<Entry>, glib::Error> {
+    // FileInfo stays on its owning thread. Only plain sort data moves to the worker.
+    let mut input = Vec::with_capacity(entries.len());
+    for (batch, chunk) in entries.chunks(1024).enumerate() {
+        if batch != 0 {
+            yield_to_ui().await;
+        }
+        input.extend(chunk.iter().map(|entry| {
+            let folder = entry.is_folder();
+            let value = match order.field {
+                SortField::Name => SortValue::Name,
+                SortField::Modified => SortValue::Modified(
+                    entry.info.attribute_uint64("time::modified"),
+                    entry.info.attribute_uint32("time::modified-usec"),
+                ),
+                SortField::Size => SortValue::Size(if folder { 0 } else { entry.info.size() }),
+                SortField::Type => SortValue::Type(if folder {
+                    "inode/directory".to_string()
+                } else {
+                    entry
+                        .content_type()
+                        .map(|mime| mime.to_string())
+                        .unwrap_or_default()
+                }),
+            };
+            (
+                order.folders_first && !folder,
+                entry.name().to_string(),
+                value,
+            )
         }));
     }
-    let mut keyed: Vec<_> = entries
-        .into_iter()
-        .map(|entry| {
-            (
-                !entry.is_folder(),
-                glib::FilenameCollationKey::from(entry.name()),
-                entry,
-            )
-        })
-        .collect();
-    keyed.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
-    Ok(keyed.into_iter().map(|(_, _, entry)| entry).collect())
+    let sort = move || {
+        let mut keyed: Vec<_> = input
+            .into_iter()
+            .enumerate()
+            .map(|(index, (group, name, value))| {
+                (group, glib::FilenameCollationKey::from(name), value, index)
+            })
+            .collect();
+        keyed.sort_unstable_by(|a, b| {
+            let primary = if order.field == SortField::Name {
+                a.1.cmp(&b.1)
+            } else {
+                a.2.cmp(&b.2)
+            };
+            a.0.cmp(&b.0)
+                .then(if order.descending {
+                    primary.reverse()
+                } else {
+                    primary
+                })
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.3.cmp(&b.3))
+        });
+        keyed
+            .into_iter()
+            .map(|(_, _, _, index)| index)
+            .collect::<Vec<_>>()
+    };
+    let indices = if entries.len() <= 512 {
+        sort()
+    } else {
+        gio::spawn_blocking(sort)
+            .await
+            .map_err(|_| glib::Error::new(gio::IOErrorEnum::Failed, "Could not sort the folder"))?
+    };
+    let mut entries: Vec<_> = entries.into_iter().map(Some).collect();
+    let mut sorted = Vec::with_capacity(entries.len());
+    for (batch, chunk) in indices.chunks(2048).enumerate() {
+        if batch != 0 {
+            yield_to_ui().await;
+        }
+        sorted.extend(chunk.iter().map(|&index| entries[index].take().unwrap()));
+    }
+    Ok(sorted)
+}
+
+pub(crate) async fn yield_to_ui() {
+    glib::timeout_future_with_priority(glib::Priority::LOW, std::time::Duration::ZERO).await;
 }
 
 #[derive(Clone, Debug)]
@@ -196,6 +351,84 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn sort_fields_respect_direction_and_keep_folder_groups_independent() {
+        fn entry(name: &str, folder: bool, size: i64, modified: u64, mime: &str) -> Entry {
+            let info = gio::FileInfo::new();
+            info.set_display_name(name);
+            info.set_file_type(if folder {
+                gio::FileType::Directory
+            } else {
+                gio::FileType::Regular
+            });
+            info.set_size(size);
+            info.set_attribute_uint64("time::modified", modified);
+            info.set_content_type(mime);
+            Entry {
+                file: gio::File::for_path(format!("/tmp/{name}")),
+                info,
+            }
+        }
+
+        let context = glib::MainContext::new();
+        context
+            .with_thread_default(|| {
+                context.block_on(async {
+                    let entries = [
+                        entry("file10.png", false, 20, 2, "image/png"),
+                        entry("file2.txt", false, 10, 4, "text/plain"),
+                        entry("z-folder", true, 4000, 3, "inode/directory"),
+                    ];
+                    for (field, descending, folders_first, expected) in [
+                        (
+                            SortField::Name,
+                            false,
+                            true,
+                            ["z-folder", "file2.txt", "file10.png"],
+                        ),
+                        (
+                            SortField::Name,
+                            true,
+                            true,
+                            ["z-folder", "file10.png", "file2.txt"],
+                        ),
+                        (
+                            SortField::Modified,
+                            true,
+                            false,
+                            ["file2.txt", "z-folder", "file10.png"],
+                        ),
+                        (
+                            SortField::Size,
+                            true,
+                            false,
+                            ["file10.png", "file2.txt", "z-folder"],
+                        ),
+                        (
+                            SortField::Type,
+                            false,
+                            true,
+                            ["z-folder", "file10.png", "file2.txt"],
+                        ),
+                    ] {
+                        let order = SortOrder {
+                            field,
+                            descending,
+                            folders_first,
+                        };
+                        let names: Vec<_> = sort_entries(entries.to_vec(), order)
+                            .await
+                            .unwrap()
+                            .iter()
+                            .map(|entry| entry.name().to_string())
+                            .collect();
+                        assert_eq!(names, expected);
+                    }
+                })
+            })
+            .unwrap();
+    }
+
+    #[test]
     fn directory_listing_move_conflict_and_undo() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
@@ -245,7 +478,23 @@ mod tests {
             .with_thread_default(|| {
                 context.block_on(async {
                     let root = gio::File::for_path(root);
-                    assert_eq!(read_folder(&root).await.unwrap().len(), 10_001);
+                    let mut received = 0;
+                    let entries = scan_folder(&root, true, |entries, first_new| {
+                        assert_eq!(first_new, received);
+                        if received == 0 {
+                            assert_eq!(entries.len(), 32);
+                        }
+                        assert!(!entries[first_new..].is_empty());
+                        received = entries.len();
+                    })
+                    .await
+                    .unwrap();
+                    let entries = sort_entries(entries, SortOrder::default()).await.unwrap();
+                    assert_eq!(received, 10_001);
+                    assert_eq!(entries.len(), received);
+                    assert!(entries[0].is_folder());
+                    assert_eq!(entries[1].name(), "entry-00000");
+                    assert_eq!(entries.last().unwrap().name(), "entry-09999");
                     for (show_hidden, expected) in [(false, 1), (true, 2)] {
                         let mut results = Vec::new();
                         search(

@@ -1,6 +1,6 @@
 use super::{
     Window,
-    views::{entry_at, scroller, update_icon},
+    views::{entry_at, update_icon},
 };
 use crate::{
     files::{self, Entry},
@@ -22,6 +22,7 @@ pub struct Search {
     pub results: gio::ListStore,
     pub view: gtk::ListView,
     pub status: gtk::Label,
+    spinner: gtk::Spinner,
 }
 
 impl Search {
@@ -97,10 +98,16 @@ impl Search {
             results,
             view,
             status,
+            spinner: gtk::Spinner::builder()
+                .margin_start(12)
+                .spinning(true)
+                .visible(false)
+                .build(),
         }
     }
 
     fn cancel(&self) {
+        self.spinner.set_visible(false);
         if let Some(timer) = self.timer.take() {
             timer.remove();
         }
@@ -113,8 +120,11 @@ impl Search {
 impl Window {
     pub(super) fn setup_search(&self) {
         let results = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        results.append(&self.search.status);
-        results.append(&scroller(&self.search.view));
+        let header = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        header.append(&self.search.spinner);
+        header.append(&self.search.status);
+        results.append(&header);
+        results.append(&self.scroller(&self.search.view));
         self.panel.add_named(&results, Some("search"));
         let weak = self.weak.clone();
         self.search.entry.connect_search_changed(move |_| {
@@ -205,6 +215,7 @@ impl Window {
             return;
         }
         self.search.status.set_label(&tr("Searching…"));
+        self.search.spinner.set_visible(true);
         let weak = self.weak.clone();
         let folder = self.current();
         self.search.timer.replace(Some(glib::timeout_add_local_once(
@@ -215,18 +226,14 @@ impl Window {
                 };
                 state.search.timer.take();
                 let show_hidden = state.show_hidden.get();
-                let roots = if global {
-                    files::global_search_roots()
-                } else {
-                    vec![folder]
-                };
+                let archive = (!global).then(|| state.archive_for(&folder)).flatten();
                 let weak = state.weak.clone();
                 state
                     .search
                     .worker
                     .replace(Some(glib::spawn_future_local(async move {
                         let output = weak.clone();
-                        files::search(roots, query, show_hidden, global, move |batch| {
+                        let publish = move |batch: Vec<Entry>| {
                             if let Some(state) = output.upgrade() {
                                 let items: Vec<_> =
                                     batch.into_iter().map(glib::BoxedAnyObject::new).collect();
@@ -236,10 +243,20 @@ impl Window {
                                     &items,
                                 );
                             }
-                        })
-                        .await;
+                        };
+                        if let Some(archive) = archive {
+                            archive.search(&folder, &query, show_hidden, publish).await;
+                        } else {
+                            let roots = if global {
+                                files::global_search_roots()
+                            } else {
+                                vec![folder]
+                            };
+                            files::search(roots, query, show_hidden, global, publish).await;
+                        }
                         if let Some(state) = weak.upgrade() {
                             state.search.worker.take();
+                            state.search.spinner.set_visible(false);
                             state.search.status.set_label(
                                 &if state.search.results.n_items() == 0 {
                                     tr("No matching files")
@@ -312,7 +329,11 @@ impl Window {
         }
         self.selection.unselect_all();
         for position in 0..self.store.n_items() {
-            if entry_at(&self.store, position).is_some_and(|entry| uris.contains(&entry.uri())) {
+            if self
+                .store
+                .entry(position)
+                .is_some_and(|entry| uris.contains(&entry.uri()))
+            {
                 self.selection.select_item(position, false);
             }
         }
@@ -342,24 +363,135 @@ impl Window {
             return;
         }
         drop(layout);
-        for position in 0..self.store.n_items() {
-            if entry_at(&self.store, position).is_some_and(|entry| entry.uri() == uri) {
-                let flags = gtk::ListScrollFlags::FOCUS | gtk::ListScrollFlags::SELECT;
-                if let Some(widget) = self
-                    .file_views
-                    .visible_child()
-                    .and_downcast::<gtk::ScrolledWindow>()
-                    .and_then(|scroller| scroller.child())
-                {
-                    if let Some(list) = widget.downcast_ref::<gtk::ListView>() {
-                        list.scroll_to(position, flags, None);
-                    }
-                    if let Some(grid) = widget.downcast_ref::<gtk::GridView>() {
-                        grid.scroll_to(position, flags, None);
-                    }
-                }
-                break;
-            }
+        if let Some(position) = (0..self.store.n_items()).find(|&position| {
+            self.store
+                .entry(position)
+                .is_some_and(|entry| entry.uri() == uri)
+        }) {
+            self.reveal_file_row(position, uri);
         }
+    }
+
+    fn reveal_file_row(&self, position: u32, uri: &str) {
+        let Some(viewport) = self
+            .file_views
+            .visible_child()
+            .and_downcast::<gtk::ScrolledWindow>()
+        else {
+            return;
+        };
+        let Some(view) = viewport.child() else {
+            return;
+        };
+        let grid = view.is::<gtk::GridView>();
+        let scroll = self
+            .file_scroll
+            .get()
+            .map(|scrolls| &scrolls[usize::from(grid)]);
+        let complete = move |view: &gtk::Widget, focus: bool| {
+            let mut flags = gtk::ListScrollFlags::SELECT;
+            flags.set(gtk::ListScrollFlags::FOCUS, focus);
+            if let Some(list) = view.downcast_ref::<gtk::ListView>() {
+                list.scroll_to(position, flags, None);
+            } else if let Some(grid) = view.downcast_ref::<gtk::GridView>() {
+                grid.scroll_to(position, flags, None);
+            }
+        };
+
+        if let Some(scroll) = scroll
+            && scroll.enabled(&viewport)
+            && let Some(target) = self.file_row_target(&viewport, &view, grid, position, uri)
+        {
+            self.stop_file_motion();
+            self.selection.select_item(position, false);
+            let view = view.downgrade();
+            let weak = self.weak.clone();
+            let uri = uri.to_owned();
+            scroll.scroll_to(
+                target,
+                Some(Box::new(move || {
+                    if let (Some(state), Some(view)) = (weak.upgrade(), view.upgrade())
+                        && state.selection.is_selected(position)
+                        && state
+                            .store
+                            .entry(position)
+                            .is_some_and(|entry| entry.uri() == uri)
+                    {
+                        let focus = state
+                            .window
+                            .upgrade()
+                            .and_then(|window| gtk::prelude::GtkWindowExt::focus(&window));
+                        complete(
+                            &view,
+                            focus.is_none_or(|focus| focus == view || focus.is_ancestor(&view)),
+                        );
+                    }
+                })),
+            );
+        } else {
+            if let Some(scroll) = scroll {
+                scroll.cancel();
+            }
+            complete(&view, true);
+        }
+    }
+
+    fn file_row_target(
+        &self,
+        viewport: &gtk::ScrolledWindow,
+        view: &gtk::Widget,
+        grid: bool,
+        position: u32,
+        uri: &str,
+    ) -> Option<f64> {
+        let adjustment = viewport.vadjustment();
+        let page = adjustment.page_size();
+        let extent = adjustment.upper() - adjustment.lower();
+        if page <= 0.0 || extent <= page {
+            return None;
+        }
+        let icons = if grid {
+            &self.grid_icons
+        } else {
+            &self.list_icons
+        }
+        .borrow();
+        let bounds = |bound: &super::motion::BoundIcon| {
+            let cell = bound.image.upgrade()?.parent()?.parent()?;
+            cell.compute_bounds(view)
+        };
+
+        let columns = if grid {
+            let width = icons.values().find_map(|bound| {
+                bounds(bound)
+                    .map(|rect| rect.width())
+                    .filter(|width| *width > 0.0)
+            })?;
+            (view.width() as f32 / width).round().clamp(1.0, 16.0) as u32
+        } else {
+            1
+        };
+        let rows = self.store.n_items().div_ceil(columns);
+        let stride = extent / f64::from(rows);
+        let estimated_top = adjustment.lower() + f64::from(position / columns) * stride;
+        // GTK also binds some offscreen items. Their allocations need not reflect
+        // their model positions until the viewport has scrolled to that part of the model.
+        let relative_top = estimated_top - adjustment.value();
+        if relative_top >= -stride
+            && relative_top < page
+            && let Some(rect) = icons.get(uri).and_then(bounds)
+            && rect.height() > 0.0
+            && (f64::from(rect.y()) - relative_top).abs() <= stride
+        {
+            let top = f64::from(rect.y());
+            let bottom = top + f64::from(rect.height());
+            let offset = if top < 0.0 {
+                top
+            } else {
+                (bottom - page).max(0.0)
+            };
+            return Some(adjustment.value() + offset);
+        }
+        Some(estimated_top + (stride - page) / 2.0)
     }
 }

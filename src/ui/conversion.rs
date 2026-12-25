@@ -216,7 +216,7 @@ pub(super) fn formats(entry: &Entry) -> Vec<Format> {
     if entry.info.file_type() != gio::FileType::Regular || !entry.file.is_native() {
         return Vec::new();
     }
-    let Some(content) = entry.info.content_type() else {
+    let Some(content) = entry.content_type() else {
         return Vec::new();
     };
     let path = entry.file.path().unwrap_or_default();

@@ -1,5 +1,5 @@
 use super::{
-    Window,
+    Window, archive,
     conversion::{self, Format},
     kde_connect::Device,
     notes::NoteRequest,
@@ -22,11 +22,17 @@ enum Command {
     OpenWith(gio::File),
     Clipboard(Vec<gio::File>, bool),
     Trash(Vec<gio::File>),
+    EmptyTrash,
     Rename(gio::File),
     Restore(Entry),
     Submenu(Vec<(String, Command)>),
     Share(Device, Vec<gio::File>),
     Convert(gio::File, Format),
+    Extract {
+        file: gio::File,
+        canvas: bool,
+        choose_folder: bool,
+    },
 }
 
 impl Command {
@@ -43,9 +49,15 @@ impl Command {
             Self::OpenWith(file) => state.launch_file(file, true),
             Self::Clipboard(files, cut) => state.put_on_clipboard(files.clone(), *cut),
             Self::Trash(files) => state.enqueue(Job::Trash(files.clone())),
+            Self::EmptyTrash => state.confirm_empty_trash(),
             Self::Rename(file) => state.rename_item(file.clone()),
             Self::Restore(entry) => state.restore(entry),
             Self::Convert(file, format) => state.enqueue(Job::Convert(file.clone(), *format)),
+            Self::Extract {
+                file,
+                canvas,
+                choose_folder,
+            } => state.extract_archive(file.clone(), *canvas, *choose_folder),
             Self::Share(device, files) => state.share_with_kde(device.clone(), files.clone()),
             Self::Submenu(..) => unreachable!("a submenu opens another menu page"),
         }
@@ -53,6 +65,24 @@ impl Command {
 }
 
 impl Window {
+    pub(super) fn setup_trash_menu(&self, button: &gtk::Button) {
+        let click = gtk::GestureClick::new();
+        click.set_button(3);
+        let weak = self.weak.clone();
+        click.connect_pressed(move |gesture, _, x, y| {
+            if let (Some(state), Some(widget)) = (weak.upgrade(), gesture.widget()) {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                state.show_commands(
+                    &widget,
+                    x,
+                    y,
+                    vec![vec![(tr("Empty Trash…"), Command::EmptyTrash)]],
+                );
+            }
+        });
+        button.add_controller(click);
+    }
+
     pub(super) fn setup_empty_menu(&self) {
         let click = gtk::GestureClick::new();
         click.set_button(3);
@@ -96,6 +126,23 @@ impl Window {
             let mut open = vec![(tr("Open"), Command::Open(entry.clone()))];
             if !entry.is_folder() {
                 open.push((tr("Open With…"), Command::OpenWith(file.clone())));
+            }
+            if archive::supported(entry) {
+                open.extend(
+                    [(tr("Extract Here"), false), (tr("Extract To…"), true)]
+                        .into_iter()
+                        .filter(|(_, choose_folder)| !archived || *choose_folder)
+                        .map(|(label, choose_folder)| {
+                            (
+                                label,
+                                Command::Extract {
+                                    file: file.clone(),
+                                    canvas,
+                                    choose_folder,
+                                },
+                            )
+                        }),
+                );
             }
             let formats = if archived {
                 Vec::new()
@@ -231,7 +278,7 @@ impl Window {
                     options.append(&back);
                     options.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
                     let choices_list = gtk::Box::new(gtk::Orientation::Vertical, 2);
-                    let scroll = super::views::scroller(&choices_list);
+                    let scroll = self.scroller(&choices_list);
                     scroll.set_max_content_height(320);
                     scroll.set_propagate_natural_height(true);
                     options.append(&scroll);

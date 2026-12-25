@@ -27,6 +27,7 @@ impl Device {
 
 pub(super) struct Integration {
     pub section: gtk::Box,
+    connecting: gtk::Box,
     devices: RefCell<Vec<Device>>,
     refresh: RefCell<Option<glib::JoinHandle<()>>>,
     mounting: RefCell<Option<glib::JoinHandle<()>>>,
@@ -41,6 +42,7 @@ impl Integration {
                 .spacing(4)
                 .visible(false)
                 .build(),
+            connecting: super::loading_indicator(&tr("Connecting to device…")),
             devices: RefCell::default(),
             refresh: RefCell::default(),
             mounting: RefCell::default(),
@@ -49,6 +51,7 @@ impl Integration {
     }
 
     fn stop(&self) {
+        self.connecting.set_visible(false);
         if let Some(timer) = self.timer.take() {
             timer.remove();
         }
@@ -200,7 +203,7 @@ impl Window {
             self.kde_connect.devices.borrow_mut().clear();
             return;
         }
-        self.show_kde_devices(&tr("Looking for devices…"));
+        self.show_kde_devices(&tr("Looking for devices…"), true);
         self.refresh_kde_devices();
         let weak = self.weak.clone();
         self.kde_connect.timer.replace(Some(glib::timeout_add_local(
@@ -232,18 +235,18 @@ impl Window {
                             devices.is_empty() || *state.kde_connect.devices.borrow() != devices;
                         if changed {
                             state.kde_connect.devices.replace(devices);
-                            state.show_kde_devices(&tr("No paired devices online"));
+                            state.show_kde_devices(&tr("No paired devices online"), false);
                         }
                     }
                     Err(_) => {
                         state.kde_connect.devices.borrow_mut().clear();
-                        state.show_kde_devices(&tr("KDE Connect is unavailable"));
+                        state.show_kde_devices(&tr("KDE Connect is unavailable"), false);
                     }
                 }
             })));
     }
 
-    fn show_kde_devices(&self, status: &str) {
+    fn show_kde_devices(&self, status: &str, loading: bool) {
         let section = &self.kde_connect.section;
         while let Some(child) = section.first_child() {
             section.remove(&child);
@@ -256,7 +259,12 @@ impl Window {
                 .build(),
         );
         let devices = self.kde_connect.devices.borrow();
-        if devices.is_empty() {
+        if loading {
+            let activity = super::loading_indicator(status);
+            activity.set_margin_start(10);
+            activity.set_visible(true);
+            section.append(&activity);
+        } else if devices.is_empty() {
             section.append(
                 &gtk::Label::builder()
                     .label(status)
@@ -289,6 +297,8 @@ impl Window {
             });
             section.append(&button);
         }
+        self.kde_connect.connecting.set_margin_start(10);
+        section.append(&self.kde_connect.connecting);
     }
 
     pub(super) fn kde_share_devices(&self) -> Vec<Device> {
@@ -321,7 +331,7 @@ impl Window {
         if self.kde_connect.mounting.borrow().is_some() {
             return;
         }
-        self.toast(&tr("Connecting to device…"));
+        self.kde_connect.connecting.set_visible(true);
         let weak = self.weak.clone();
         let from = self.current();
         self.kde_connect
@@ -330,9 +340,17 @@ impl Window {
                 let result = mount_device(&device).await;
                 let Some(state) = weak.upgrade() else { return };
                 state.kde_connect.mounting.take();
+                state.kde_connect.connecting.set_visible(false);
                 if state.data.borrow().kde_connect && state.current().equal(&from) {
                     match result {
-                        Ok(folders) => state.choose_kde_folder(&device.name, folders),
+                        Ok((root, folders)) => {
+                            let mut mounts = state.kde_mounts.borrow_mut();
+                            if !mounts.iter().any(|known| known.equal(&root)) {
+                                mounts.push(root);
+                            }
+                            drop(mounts);
+                            state.choose_kde_folder(&device.name, folders);
+                        }
                         Err(error) => state.kde_error(&tr("Could not browse the device"), &error),
                     }
                 }
@@ -354,7 +372,7 @@ impl Window {
         dialog.add_response("cancel", &tr("Cancel"));
         dialog.set_close_response("cancel");
         let choices = gtk::Box::new(gtk::Orientation::Vertical, 4);
-        let scroll = super::views::scroller(&choices);
+        let scroll = self.scroller(&choices);
         scroll.set_max_content_height(280);
         scroll.set_propagate_natural_height(true);
         for (label, folder) in folders {
@@ -417,7 +435,9 @@ async fn send_files(device: &Device, files: &[gio::File]) -> Result<(), glib::Er
     .await
 }
 
-async fn mount_device(device: &Device) -> Result<Vec<(String, gio::File)>, glib::Error> {
+async fn mount_device(
+    device: &Device,
+) -> Result<(gio::File, Vec<(String, gio::File)>), glib::Error> {
     let bus = gio::bus_get_future(gio::BusType::Session).await?;
     let path = format!("{}/sftp", device.path());
     let (mounted,): (bool,) = call(&bus, &path, SFTP, "mountAndWait", None).await?;
@@ -458,5 +478,5 @@ async fn mount_device(device: &Device) -> Result<Vec<(String, gio::File)>, glib:
     } else {
         folders.sort_by(|a, b| a.0.cmp(&b.0));
     }
-    Ok(folders)
+    Ok((gio::File::for_path(root), folders))
 }

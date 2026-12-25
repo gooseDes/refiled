@@ -37,10 +37,10 @@ pub(super) enum Job {
     Restore(Change),
     EmptyTrash,
     Convert(gio::File, Format),
-    OpenArchive {
+    Archive {
         file: gio::File,
         password: Option<String>,
-        from: gio::File,
+        action: archive::Action,
     },
     Paste {
         files: Vec<gio::File>,
@@ -172,30 +172,12 @@ impl Window {
                     state.progress.set_text(Some(&tr("Emptying Trash…")));
                     state.empty_trash(&cancel).await;
                 }
-                Job::OpenArchive {
+                Job::Archive {
                     file,
                     password,
-                    from,
+                    action,
                 } => {
-                    state.progress.set_text(Some(&tr("Opening archive…")));
-                    let result = archive::open(file.clone(), password.as_deref(), &cancel).await;
-                    if !cancel.is_cancelled() && state.current().equal(&from) {
-                        match result {
-                            Ok(archive) => {
-                                let root = archive.root.clone();
-                                state.archives.borrow_mut().push(archive);
-                                state.navigate(root);
-                            }
-                            Err(archive::Error::Password) => {
-                                state.ask_archive_password(file, password.is_some())
-                            }
-                            Err(archive::Error::Failed(error)) => state.toast(&format!(
-                                "{} {}",
-                                tr("Could not open archive:"),
-                                glib::markup_escape_text(&error),
-                            )),
-                        }
-                    }
+                    state.run_archive(file, password, action, &cancel).await;
                 }
                 Job::Convert(file, format) => {
                     state.progress.set_text(Some(&tr("Converting…")));

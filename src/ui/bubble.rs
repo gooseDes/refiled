@@ -2,7 +2,7 @@ use super::{
     Window,
     canvas::{Payload, drag_source},
     motion::{self, Feel},
-    views::{scroller, update_icon},
+    views::update_icon,
 };
 use crate::{
     files::{self, Entry},
@@ -20,7 +20,8 @@ pub struct Bubble {
     pub anchor: String,
     pub widget: gtk::Box,
     pub loader: glib::JoinHandle<()>,
-    pub _monitor: Option<gio::FileMonitor>,
+    _monitor: Option<super::folder_watch::FolderWatch>,
+    reload: Option<glib::SourceId>,
     visual: Rc<BubbleVisual>,
     animation: RefCell<Option<adw::SpringAnimation>>,
 }
@@ -136,6 +137,9 @@ impl Window {
     pub(super) fn close_bubble(&self) {
         if let Some(bubble) = self.bubble.take() {
             bubble.loader.abort();
+            if let Some(reload) = bubble.reload {
+                reload.remove();
+            }
             motion::cancel(&bubble.animation);
             let visual = bubble.visual;
             visual.interactive.set(false);
@@ -264,7 +268,7 @@ impl Window {
             Some(gtk::NoSelection::new(Some(model.clone()))),
             Some(factory),
         );
-        let list = scroller(&view);
+        let list = self.scroller(&view);
         widget.append(&list);
         let location = entry.file.clone();
         let label = gtk::Label::new(None);
@@ -272,36 +276,66 @@ impl Window {
         label.add_css_class("dim-label");
         label.set_visible(false);
         widget.append(&label);
+        let activity = super::loading_indicator(&tr("Loading files…"));
+        widget.append(&activity);
         let loader = load_contents(
             location.clone(),
             model.clone(),
             label.clone(),
+            activity.clone(),
             self.show_hidden.get(),
+            self.sort_for_folder(&location),
         );
-        let monitor = location
-            .monitor_directory(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE)
-            .ok();
-        if let Some(monitor) = &monitor {
+        let monitor = if self.uses_remote_storage(&location) {
+            None
+        } else {
             let weak = self.weak.clone();
             let uri = entry.uri().to_string();
-            monitor.connect_changed(move |_, _, _, _| {
+            super::folder_watch::FolderWatch::start(location.clone(), move |event| {
+                if matches!(event, super::folder_watch::Event::Ready) && model.n_items() == 0 {
+                    return;
+                }
                 if let Some(state) = weak.upgrade()
                     && let Some(bubble) = state
                         .bubble
                         .borrow_mut()
                         .as_mut()
-                        .filter(|bubble| bubble.anchor == uri)
+                        .filter(|bubble| bubble.anchor == uri && bubble.reload.is_none())
                 {
-                    bubble.loader.abort();
-                    bubble.loader = load_contents(
+                    let (weak, location, model, label, activity, uri) = (
+                        weak.clone(),
                         location.clone(),
                         model.clone(),
                         label.clone(),
-                        state.show_hidden.get(),
+                        activity.clone(),
+                        uri.clone(),
                     );
+                    bubble.reload = Some(glib::timeout_add_local_once(
+                        std::time::Duration::from_millis(160),
+                        move || {
+                            if let Some(state) = weak.upgrade()
+                                && let Some(bubble) = state
+                                    .bubble
+                                    .borrow_mut()
+                                    .as_mut()
+                                    .filter(|bubble| bubble.anchor == uri)
+                            {
+                                bubble.reload.take();
+                                bubble.loader.abort();
+                                bubble.loader = load_contents(
+                                    location.clone(),
+                                    model,
+                                    label,
+                                    activity,
+                                    state.show_hidden.get(),
+                                    state.sort_for_folder(&location),
+                                );
+                            }
+                        },
+                    ));
                 }
-            });
-        }
+            })
+        };
         let layer = gtk::Fixed::new();
         layer.set_halign(gtk::Align::Start);
         layer.set_valign(gtk::Align::Start);
@@ -320,6 +354,7 @@ impl Window {
             widget,
             loader,
             _monitor: monitor,
+            reload: None,
             visual: visual.clone(),
             animation: RefCell::new(None),
         }));
@@ -342,10 +377,15 @@ fn load_contents(
     folder: gio::File,
     model: gio::ListStore,
     label: gtk::Label,
+    activity: gtk::Box,
     show_hidden: bool,
+    sort: files::SortOrder,
 ) -> glib::JoinHandle<()> {
+    activity.set_visible(true);
     glib::spawn_future_local(async move {
-        match files::read_folder(&folder).await {
+        let result = files::read_sorted_folder(&folder, sort).await;
+        activity.set_visible(false);
+        match result {
             Ok(entries) => {
                 let entries: Vec<_> = entries
                     .into_iter()

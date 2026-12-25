@@ -1,8 +1,11 @@
 use super::{Window, icon_button};
-use crate::files::{self, Entry};
+use crate::{
+    files::{self, Entry},
+    storage::Data,
+};
 use gettextrs::gettext as tr;
 use gtk::{gdk, gio, glib, prelude::*};
-use std::{cell::RefCell, path::Path, time::Duration};
+use std::{cell::RefCell, path::Path, rc::Rc, time::Duration};
 
 const MAX_SUGGESTIONS: usize = 12;
 
@@ -10,6 +13,7 @@ pub(super) struct PathEditor {
     pub stack: gtk::Stack,
     entry: gtk::Entry,
     close: gtk::Button,
+    spinner: gtk::Spinner,
     suggestions: gtk::ListBox,
     scroll: gtk::ScrolledWindow,
     popup: gtk::Popover,
@@ -28,7 +32,7 @@ struct Completion {
 }
 
 impl PathEditor {
-    pub fn new(breadcrumb: &gtk::Box) -> Self {
+    pub fn new(breadcrumb: &gtk::Box, data: &Rc<RefCell<Data>>) -> Self {
         let entry = gtk::Entry::builder()
             .hexpand(true)
             .placeholder_text(tr("Enter a location"))
@@ -41,6 +45,13 @@ impl PathEditor {
         bar.add_css_class("path-editor");
         bar.set_valign(gtk::Align::Center);
         bar.append(&entry);
+        let spinner = gtk::Spinner::builder()
+            .spinning(true)
+            .visible(false)
+            .margin_start(8)
+            .tooltip_text(tr("Loading location…"))
+            .build();
+        bar.append(&spinner);
         bar.append(&close);
         let stack = gtk::Stack::builder().hexpand(true).build();
         stack.add_named(breadcrumb, Some("breadcrumbs"));
@@ -58,6 +69,7 @@ impl PathEditor {
             .focusable(false)
             .propagate_natural_height(true)
             .build();
+        super::scroll::SmoothScroll::attach(&scroll, data, None);
         let popup = gtk::Popover::builder()
             .child(&scroll)
             .autohide(false)
@@ -70,6 +82,7 @@ impl PathEditor {
             stack,
             entry,
             close,
+            spinner,
             suggestions,
             scroll,
             popup,
@@ -85,6 +98,7 @@ impl PathEditor {
     }
 
     fn cancel(&self) {
+        self.spinner.set_visible(false);
         if let Some(timer) = self.debounce.take() {
             timer.remove();
         }
@@ -290,16 +304,28 @@ impl Window {
         let input = editor.entry.text();
         let (prefix, _) = completion_parts(&input);
         let parent = resolve_path(&self.current(), prefix);
+        let archive = self.archive_for(&parent);
+        editor.spinner.set_visible(true);
         let weak = self.weak.clone();
         editor
             .request
             .replace(Some(glib::spawn_future_local(async move {
-                let entries = files::read_folder(&parent).await;
+                let entries = if let Some(archive) = archive {
+                    match archive.scan(&parent, |_, _| {}).await {
+                        Ok(entries) => {
+                            files::sort_entries(entries, files::SortOrder::default()).await
+                        }
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    files::read_folder(&parent).await
+                };
                 let Some(state) = weak.upgrade() else {
                     return;
                 };
                 let editor = &state.path_editor;
                 editor.request.take();
+                editor.spinner.set_visible(false);
                 if let Ok(entries) = entries {
                     let (prefix, leaf) = completion_parts(&input);
                     let choices = completions(&entries, prefix, leaf, state.show_hidden.get());
@@ -352,21 +378,32 @@ impl Window {
         editor.cancel();
         editor.reset_suggestions();
         let file = resolve_path(&self.current(), &input);
+        let archive = self.archive_for(&file);
+        editor.spinner.set_visible(true);
         let weak = self.weak.clone();
         editor
             .request
             .replace(Some(glib::spawn_future_local(async move {
-                let result = file
-                    .query_info_future(
+                let result = if let Some(archive) = archive {
+                    archive.entry(&file).map(|entry| entry.info).ok_or_else(|| {
+                        glib::Error::new(
+                            gio::IOErrorEnum::NotFound,
+                            &tr("Item not found in the archive."),
+                        )
+                    })
+                } else {
+                    file.query_info_future(
                         files::ATTRIBUTES,
                         gio::FileQueryInfoFlags::NONE,
                         glib::Priority::DEFAULT,
                     )
-                    .await;
+                    .await
+                };
                 let Some(state) = weak.upgrade() else {
                     return;
                 };
                 state.path_editor.request.take();
+                state.path_editor.spinner.set_visible(false);
                 match result {
                     Ok(info) => {
                         state.close_path_editor();

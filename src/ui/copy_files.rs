@@ -14,6 +14,18 @@ pub(super) async fn copy(
     cancel: &gio::Cancellable,
     progress: impl Fn(i64, i64) + Clone + 'static,
 ) -> Result<(), glib::Error> {
+    copy_to(source, destination, false, cancel, progress)
+        .await
+        .map(|_| ())
+}
+
+pub(super) async fn copy_to(
+    source: &gio::File,
+    destination: &gio::File,
+    rename_conflicts: bool,
+    cancel: &gio::Cancellable,
+    progress: impl Fn(i64, i64) + Clone + 'static,
+) -> Result<gio::File, glib::Error> {
     let name = source.basename().ok_or_else(invalid_destination)?;
     check_destination(source, destination).await?;
     cancel.set_error_if_cancelled()?;
@@ -21,39 +33,43 @@ pub(super) async fn copy(
     // Copy into a folder we own. Publish it by renaming only after the whole copy succeeds.
     let staging = staging_folder(destination).await?;
     let staged = staging.child("item");
-    let mut result = copy_tree(source.clone(), staged.clone(), cancel.clone(), progress).await;
-    if result.is_ok() {
+    let result = copy_tree(source.clone(), staged.clone(), cancel.clone(), progress).await;
+    let result = if let Err(error) = result {
+        Err(error)
+    } else {
         let same_folder = source
             .parent()
             .is_some_and(|parent| parent.equal(destination));
         let commit = gio::Cancellable::new();
-        for index in 1.. {
+        let mut index = u32::from(same_folder);
+        loop {
             if let Err(error) = cancel.set_error_if_cancelled() {
-                result = Err(error);
-                break;
+                break Err(error);
             }
-            let target = if same_folder {
-                destination.child(copy_name(name.as_os_str(), index))
-            } else {
+            let target = if index == 0 {
                 destination.child(&name)
+            } else {
+                destination.child(copy_name(name.as_os_str(), index))
             };
-            result = Move {
+            let result = Move {
                 from: staged.clone(),
-                to: target,
+                to: target.clone(),
             }
             .run(&commit, |_, _| {})
             .await;
-            if !same_folder
-                || !result
-                    .as_ref()
-                    .is_err_and(|error| error.matches(gio::IOErrorEnum::Exists))
-            {
-                break;
+            match result {
+                Err(error)
+                    if (same_folder || rename_conflicts)
+                        && error.matches(gio::IOErrorEnum::Exists) =>
+                {
+                    index += 1;
+                }
+                result => break result.map(|()| target),
             }
         }
-    }
+    };
     let cleanup = delete_tree(staging, gio::Cancellable::new()).await;
-    result.and(cleanup)
+    result.and_then(|target| cleanup.map(|()| target))
 }
 
 pub(super) async fn move_file(

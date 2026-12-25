@@ -416,19 +416,6 @@ impl Window {
         });
     }
 
-    pub(super) fn interrupt_motion_on_input(&self, viewport: &gtk::ScrolledWindow) {
-        let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
-        scroll.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let state = self.weak.clone();
-        scroll.connect_scroll(move |_, _, _| {
-            if let Some(state) = state.upgrade() {
-                state.stop_file_motion();
-            }
-            glib::Propagation::Proceed
-        });
-        viewport.add_controller(scroll);
-    }
-
     pub(super) fn folder_launch_origin(&self, uri: &str) -> Option<Point> {
         if !motion::enabled(&self.body) {
             return None;
@@ -580,15 +567,20 @@ impl Window {
             .into_iter()
             .map(|file| file.uri())
             .collect();
-        let previous_uris: HashSet<_> = previous.iter().map(crate::files::Entry::uri).collect();
         let current = self.entries.borrow();
-        let current_uris: HashSet<_> = current.iter().map(crate::files::Entry::uri).collect();
-        let changed = current_uris != previous_uris;
+        let changed = current.len() != previous.len()
+            || current
+                .iter()
+                .zip(previous)
+                .any(|(new, old)| !new.file.equal(&old.file));
         let animate = changed && motion::enabled(&self.body) && self.search.scope.get().is_none();
         let added = if animate {
-            current_uris
-                .difference(&previous_uris)
-                .map(ToString::to_string)
+            let previous_uris: HashSet<_> = previous.iter().map(crate::files::Entry::uri).collect();
+            current
+                .iter()
+                .map(crate::files::Entry::uri)
+                .filter(|uri| !previous_uris.contains(uri))
+                .map(|uri| uri.to_string())
                 .collect()
         } else {
             HashSet::new()
@@ -614,18 +606,7 @@ impl Window {
                 .set_transition_type(gtk::StackTransitionType::None);
         }
         self.update_files();
-        if !selected.is_empty() {
-            let selection = gtk::Bitset::new_empty();
-            for index in 0..self.store.n_items() {
-                if super::views::entry_at(&self.store, index)
-                    .is_some_and(|e| selected.contains(&e.uri()))
-                {
-                    selection.add(index);
-                }
-            }
-            self.selection
-                .set_selection(&selection, &gtk::Bitset::new_range(0, self.store.n_items()));
-        }
+        self.restore_file_selection(&selected);
         if animate {
             self.panel
                 .set_transition_type(gtk::StackTransitionType::Crossfade);
@@ -637,13 +618,30 @@ impl Window {
         }
     }
 
+    pub(super) fn restore_file_selection(&self, selected: &HashSet<glib::GString>) {
+        if !selected.is_empty() {
+            let selection = gtk::Bitset::new_empty();
+            for index in 0..self.store.n_items() {
+                if self
+                    .store
+                    .entry(index)
+                    .is_some_and(|e| selected.contains(&e.uri()))
+                {
+                    selection.add(index);
+                }
+            }
+            self.selection
+                .set_selection(&selection, &gtk::Bitset::new_range(0, self.store.n_items()));
+        }
+    }
+
     pub(super) fn switch_file_view(&self, grid: bool) {
         let name = if grid { "grid" } else { "list" };
         if !motion::enabled(&self.body)
             || self.panel.visible_child_name().as_deref() != Some("files")
         {
             self.stop_file_motion();
-            self.file_views.set_visible_child_name(name);
+            self.activate_file_view(name);
             return;
         }
         let cells = self.visible_cells();
@@ -659,7 +657,7 @@ impl Window {
             self.freeze_viewport()
         };
         self.stop_file_motion();
-        self.file_views.set_visible_child_name(name);
+        self.activate_file_view(name);
         if let Some(position) = anchor
             && let Some(view) = self
                 .file_views
@@ -676,6 +674,30 @@ impl Window {
         }
         if !origins.is_empty() {
             self.start_file_motion(Scene::Switch(origins), previous);
+        }
+    }
+
+    fn activate_file_view(&self, name: &str) {
+        let previous = self.file_views.visible_child();
+        self.file_views.set_visible_child_name(name);
+        let set_model = |scroller: gtk::Widget, model: Option<&gtk::MultiSelection>| {
+            if let Some(view) = scroller
+                .downcast::<gtk::ScrolledWindow>()
+                .ok()
+                .and_then(|view| view.child())
+            {
+                if let Some(grid) = view.downcast_ref::<gtk::GridView>() {
+                    grid.set_model(model);
+                } else if let Some(list) = view.downcast_ref::<gtk::ListView>() {
+                    list.set_model(model);
+                }
+            }
+        };
+        if let Some(current) = self.file_views.visible_child() {
+            if let Some(previous) = previous.filter(|previous| *previous != current) {
+                set_model(previous, None);
+            }
+            set_model(current, Some(&self.selection));
         }
     }
 

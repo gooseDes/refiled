@@ -73,14 +73,31 @@ impl Layout {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(default)]
 pub struct Data {
     pub folders: BTreeMap<String, Layout>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub folder_sorts: BTreeMap<String, crate::files::SortOrder>,
     pub show_hidden: bool,
     pub grid: bool,
     pub theme: String,
     pub kde_connect: bool,
+    pub smooth_scroll: bool,
+}
+
+impl Default for Data {
+    fn default() -> Self {
+        Self {
+            folders: BTreeMap::new(),
+            folder_sorts: BTreeMap::new(),
+            show_hidden: false,
+            grid: false,
+            theme: String::new(),
+            kde_connect: false,
+            smooth_scroll: true,
+        }
+    }
 }
 
 pub fn data_path() -> PathBuf {
@@ -140,12 +157,23 @@ mod tests {
             text: "One line\nAnother line".into(),
         });
         data.folders.entry("file:///two".into()).or_default();
+        let folder_sort = crate::files::SortOrder {
+            field: crate::files::SortField::Size,
+            descending: true,
+            folders_first: false,
+        };
+        data.folder_sorts.insert("file:///one".into(), folder_sort);
         data.grid = true;
         data.kde_connect = true;
+        assert!(data.smooth_scroll);
+        data.smooth_scroll = false;
         data.save(&path).unwrap();
         let restored = Data::load_with_legacy(&path, &legacy).unwrap();
         assert!(restored.grid);
         assert!(restored.kde_connect);
+        assert!(!restored.smooth_scroll);
+        assert_eq!(restored.folder_sorts.get("file:///one"), Some(&folder_sort));
+        assert!(!restored.folder_sorts.contains_key("file:///two"));
         assert!(restored.folders["file:///one"].open);
         assert_eq!(restored.folders["file:///one"].zoom, 1.5);
         assert_eq!(
@@ -162,6 +190,12 @@ mod tests {
             restored.folders["file:///one"].screen(Point::new(40.0, 30.0)),
             Point::new(40.0, 30.0)
         );
+    }
+
+    #[test]
+    fn enables_smooth_scroll_for_existing_settings_without_the_option() {
+        let data: Data = serde_json::from_str(r#"{"grid":true}"#).unwrap();
+        assert!(data.smooth_scroll);
     }
 
     #[test]

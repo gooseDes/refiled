@@ -65,7 +65,7 @@ impl Window {
         body.append(&header);
         let sheet = gtk::Box::new(gtk::Orientation::Vertical, 10);
         sheet.add_css_class("properties-sheet");
-        let scroller = super::views::scroller(&sheet);
+        let scroller = self.scroller(&sheet);
         body.append(&scroller);
         dialog.set_content(Some(&body));
 
@@ -85,6 +85,11 @@ impl Window {
             .wrap(true)
             .build();
         sheet.append(&summary);
+        let spinner = gtk::Spinner::builder()
+            .halign(gtk::Align::Center)
+            .spinning(true)
+            .build();
+        sheet.append(&spinner);
         let free = gtk::Label::builder()
             .css_classes(["caption", "dim-label"])
             .visible(false)
@@ -122,13 +127,23 @@ impl Window {
         });
         let weak = self.weak.clone();
         let dialog_ref = dialog.downgrade();
+        let archive = self.archive_for(&file);
         let task = glib::spawn_future_local(async move {
-            let info = match file
-                .query_info_future(INFO, gio::FileQueryInfoFlags::NONE, glib::Priority::DEFAULT)
-                .await
-            {
+            let result = if let Some(archive) = &archive {
+                archive.entry(&file).map(|entry| entry.info).ok_or_else(|| {
+                    glib::Error::new(
+                        gio::IOErrorEnum::NotFound,
+                        &tr("Item not found in the archive."),
+                    )
+                })
+            } else {
+                file.query_info_future(INFO, gio::FileQueryInfoFlags::NONE, glib::Priority::DEFAULT)
+                    .await
+            };
+            let info = match result {
                 Ok(info) => info,
                 Err(error) => {
+                    spinner.set_visible(false);
                     summary.set_label(&error.to_string());
                     return;
                 }
@@ -155,16 +170,17 @@ impl Window {
                 }
             });
 
-            if directory && !file.uri().starts_with("trash:") {
+            if directory && archive.is_none() && !file.uri().starts_with("trash:") {
                 if super::places::has_bookmark(&file).await {
                     star.set_active(true);
                     star.set_icon_name("starred-symbolic");
                 }
                 star.set_visible(true);
             }
-            if let Ok(info) = file
-                .query_filesystem_info_future("filesystem::free", glib::Priority::LOW)
-                .await
+            if archive.is_none()
+                && let Ok(info) = file
+                    .query_filesystem_info_future("filesystem::free", glib::Priority::LOW)
+                    .await
                 && info.has_attribute("filesystem::free")
             {
                 let size = glib::format_size(info.attribute_uint64("filesystem::free"));
@@ -173,7 +189,11 @@ impl Window {
             }
 
             if directory {
-                let (count, size) = folder_size(file).await;
+                let (count, size) = if let Some(archive) = archive {
+                    archive.folder_stats(&file).await
+                } else {
+                    folder_size(file).await
+                };
                 let size = glib::format_size(size);
                 let format = ngettext(
                     "{count} item, totalling {size}",
@@ -188,6 +208,7 @@ impl Window {
             } else {
                 summary.set_label(&glib::format_size(info.size().max(0) as u64));
             }
+            spinner.set_visible(false);
         });
         dialog.connect_close_request(move |_| {
             task.abort();

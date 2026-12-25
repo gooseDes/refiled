@@ -5,6 +5,8 @@ mod clipboard;
 mod context;
 mod conversion;
 mod copy_files;
+mod file_model;
+mod folder_watch;
 mod hero;
 mod kde_connect;
 mod motion;
@@ -15,8 +17,11 @@ mod path_entry;
 mod places;
 mod preview;
 mod properties;
+mod scroll;
 mod search;
 mod shortcuts;
+mod sorting;
+mod typeahead;
 mod view_motion;
 mod views;
 
@@ -33,7 +38,7 @@ use std::{
     rc::{Rc, Weak},
     time::Duration,
 };
-use views::{entry_at, factory, scroller, status};
+use views::{factory, status};
 
 struct History {
     folders: Vec<gio::File>,
@@ -43,7 +48,8 @@ struct History {
 #[derive(Default)]
 pub struct Session {
     data: OnceCell<Rc<RefCell<Data>>>,
-    archives: Rc<RefCell<Vec<archive::Archive>>>,
+    archives: Rc<RefCell<Vec<Rc<archive::Archive>>>>,
+    kde_mounts: Rc<RefCell<Vec<gio::File>>>,
 }
 
 pub struct Window {
@@ -51,18 +57,23 @@ pub struct Window {
     weak: Weak<Self>,
     history: RefCell<History>,
     entries: RefCell<Vec<Entry>>,
-    monitor: RefCell<Option<gio::FileMonitor>>,
+    monitor: RefCell<Option<folder_watch::FolderWatch>>,
     reload_timer: RefCell<Option<glib::SourceId>>,
     reload_pending: Cell<bool>,
     loader: RefCell<Option<glib::JoinHandle<()>>>,
-    store: gio::ListStore,
+    sort_task: RefCell<Option<glib::JoinHandle<()>>>,
+    store: file_model::FileModel,
     selection: gtk::MultiSelection,
     file_clipboard: clipboard::FileClipboard,
     sidebar: gtk::Box,
     breadcrumb: gtk::Box,
     path_editor: path_entry::PathEditor,
     panel: gtk::Stack,
+    folder_loading: gtk::Box,
+    thumbnail_loading: gtk::Box,
+    thumbnail_jobs: Cell<usize>,
     file_views: gtk::Stack,
+    file_scroll: OnceCell<[Rc<scroll::SmoothScroll>; 2]>,
     view_motion: RefCell<Option<view_motion::Transition>>,
     grid_layout: RefCell<Option<view_motion::GridLayout>>,
     flight_surface: view_motion::FlightSurface,
@@ -71,6 +82,7 @@ pub struct Window {
     back: gtk::Button,
     forward: gtk::Button,
     view_button: gtk::Button,
+    sort_button: gtk::MenuButton,
     toasts: adw::ToastOverlay,
     show_hidden: Cell<bool>,
     canvas: Canvas,
@@ -85,9 +97,12 @@ pub struct Window {
     hero_layer: gtk::Fixed,
     list_icons: motion::IconMap,
     grid_icons: motion::IconMap,
+    grid_previews: views::GridPreviews,
+    row_updates: views::RowUpdates,
     layout: RefCell<Layout>,
     data: Rc<RefCell<Data>>,
-    archives: Rc<RefCell<Vec<archive::Archive>>>,
+    archives: Rc<RefCell<Vec<Rc<archive::Archive>>>>,
+    kde_mounts: Rc<RefCell<Vec<gio::File>>>,
     archive_notice: adw::Banner,
     save_timer: RefCell<Option<glib::SourceId>>,
     operations: operations::Operations,
@@ -95,6 +110,7 @@ pub struct Window {
     bubble: RefCell<Option<bubble::Bubble>>,
     drag_hint: gtk::Label,
     search: search::Search,
+    typeahead: typeahead::Typeahead,
     global_search_button: gtk::Button,
     local_search_button: gtk::Button,
     pending_reveal: RefCell<Option<String>>,
@@ -164,7 +180,7 @@ impl Window {
             .build();
         sidebar_header.pack_end(&menu);
         sidebar_shell.append(&sidebar_header);
-        let places = scroller(&sidebar);
+        let places = scroll::scroller(&sidebar, data);
         places.set_hexpand(false);
         sidebar_shell.append(&places);
 
@@ -180,6 +196,10 @@ impl Window {
         breadcrumb.set_hexpand(true);
         breadcrumb.set_valign(gtk::Align::Center);
         let view_button = icon_button("view-grid-symbolic", &tr("Switch to grid view"));
+        let sort_button = gtk::MenuButton::builder()
+            .icon_name("view-sort-ascending-symbolic")
+            .tooltip_text(tr("Sort files"))
+            .build();
         let canvas_button = icon_button("view-dual-symbolic", &tr("Open canvas"));
         let local_search_button = icon_button(
             "folder-saved-search-symbolic",
@@ -190,11 +210,12 @@ impl Window {
         let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 7);
         toolbar.set_hexpand(true);
         toolbar.append(&nav);
-        let path_editor = path_entry::PathEditor::new(&breadcrumb);
+        let path_editor = path_entry::PathEditor::new(&breadcrumb, data);
         toolbar.append(&path_editor.stack);
         toolbar.append(&local_search_button);
         toolbar.append(&canvas_button);
         toolbar.append(&view_button);
+        toolbar.append(&sort_button);
         toolbar.append(&controls);
         let header = adw::HeaderBar::builder()
             .show_start_title_buttons(false)
@@ -243,11 +264,29 @@ impl Window {
         panes.set_resize_end_child(false);
         panes.set_position(640);
         panes.set_start_child(Some(&canvas.root));
-        panes.set_end_child(Some(&panel));
+        let file_pane = gtk::Overlay::new();
+        file_pane.set_child(Some(&panel));
+        let folder_loading = loading_indicator(&tr("Loading files…"));
+        folder_loading.set_halign(gtk::Align::End);
+        folder_loading.set_valign(gtk::Align::End);
+        folder_loading.set_margin_end(12);
+        folder_loading.set_margin_bottom(12);
+        folder_loading.set_can_target(false);
+        folder_loading.add_css_class("operation-progress");
+        file_pane.add_overlay(&folder_loading);
+        panes.set_end_child(Some(&file_pane));
         let body = gtk::Overlay::new();
         body.set_child(Some(&panes));
         body.set_hexpand(true);
         body.set_vexpand(true);
+        let thumbnail_loading = loading_indicator(&tr("Loading previews…"));
+        thumbnail_loading.set_halign(gtk::Align::Start);
+        thumbnail_loading.set_valign(gtk::Align::End);
+        thumbnail_loading.set_margin_start(12);
+        thumbnail_loading.set_margin_bottom(12);
+        thumbnail_loading.set_can_target(false);
+        thumbnail_loading.add_css_class("operation-progress");
+        body.add_overlay(&thumbnail_loading);
         let drop_edge = gtk::Box::new(gtk::Orientation::Vertical, 0);
         drop_edge.add_css_class("canvas-drop-edge");
         drop_edge.set_width_request(30);
@@ -278,6 +317,7 @@ impl Window {
             .build();
         drag_hint.set_can_target(false);
         body.add_overlay(&drag_hint);
+        let typeahead = typeahead::Typeahead::attach(&body);
         let hero_layer = motion::layer(&body);
         let flight_surface = view_motion::FlightSurface::attach(&body);
         content.append(&body);
@@ -289,7 +329,7 @@ impl Window {
         toasts.set_child(Some(&layout));
         window.set_content(Some(&toasts));
 
-        let store = gio::ListStore::new::<glib::BoxedAnyObject>();
+        let store = file_model::FileModel::new();
         let state = Rc::new_cyclic(|weak| Self {
             window: window.downgrade(),
             weak: weak.clone(),
@@ -302,6 +342,7 @@ impl Window {
             reload_timer: RefCell::new(None),
             reload_pending: Cell::new(false),
             loader: RefCell::new(None),
+            sort_task: RefCell::new(None),
             selection: gtk::MultiSelection::new(Some(store.clone())),
             file_clipboard: clipboard::FileClipboard::default(),
             store,
@@ -309,7 +350,11 @@ impl Window {
             breadcrumb,
             path_editor,
             panel,
+            folder_loading,
+            thumbnail_loading,
+            thumbnail_jobs: Cell::new(0),
             file_views,
+            file_scroll: OnceCell::new(),
             view_motion: RefCell::new(None),
             grid_layout: RefCell::new(None),
             flight_surface,
@@ -318,6 +363,7 @@ impl Window {
             back,
             forward,
             view_button,
+            sort_button,
             toasts,
             show_hidden: Cell::new(data.borrow().show_hidden),
             canvas,
@@ -332,9 +378,12 @@ impl Window {
             hero_layer,
             list_icons: motion::IconMap::default(),
             grid_icons: motion::IconMap::default(),
+            grid_previews: views::GridPreviews::default(),
+            row_updates: views::RowUpdates::default(),
             layout: RefCell::new(Layout::default()),
             data: data.clone(),
             archives: session.archives.clone(),
+            kde_mounts: session.kde_mounts.clone(),
             archive_notice,
             save_timer: RefCell::new(None),
             operations: operations::Operations::default(),
@@ -342,6 +391,7 @@ impl Window {
             bubble: RefCell::new(None),
             drag_hint,
             search,
+            typeahead,
             global_search_button,
             local_search_button,
             pending_reveal: RefCell::new(None),
@@ -365,11 +415,15 @@ impl Window {
                     return glib::Propagation::Stop;
                 }
                 state.close_search(false);
+                state.clear_typeahead();
                 state.close_path_editor();
                 state.stop_file_motion();
                 state.stop_flight();
                 state.interrupt_camera();
                 state.cancel_reload();
+                state.monitor.take();
+                state.row_updates.cancel();
+                state.close_bubble();
                 state.flush_save();
                 glib::Propagation::Proceed
             }
@@ -413,8 +467,10 @@ impl Window {
         state.setup_path_editor();
         state.setup_file_clipboard();
         state.setup_shortcuts();
+        state.setup_typeahead(&window);
         state.setup_empty_menu();
         state.setup();
+        state.setup_sorting(&window);
         state.open_location();
         window.present();
         if let Some(error) = load_error {
@@ -430,7 +486,6 @@ impl Window {
             Some(factory(false, self.weak.clone())),
         );
         let grid = gtk::GridView::builder()
-            .model(&selection)
             .factory(&factory(true, self.weak.clone()))
             .max_columns(16)
             .build();
@@ -451,10 +506,16 @@ impl Window {
             }
         });
         self.watch_grid_layout(&grid);
-        for (view, name) in [(scroller(&list), "list"), (scroller(&grid), "grid")] {
-            self.interrupt_motion_on_input(&view);
+        let add_view = |child: &gtk::Widget, name| {
+            let view = scroll::build(child);
+            let motion = scroll::SmoothScroll::attach(&view, &self.data, Some(self.weak.clone()));
             self.file_views.add_named(&view, Some(name));
-        }
+            motion
+        };
+        let _ = self.file_scroll.set([
+            add_view(list.upcast_ref(), "list"),
+            add_view(grid.upcast_ref(), "grid"),
+        ]);
         self.view_button.connect_clicked({
             let weak = self.weak.clone();
             move |button| {
@@ -551,7 +612,12 @@ impl Window {
     }
 
     fn add_place(&self, label: &str, icon: &str, file: gio::File) {
-        self.sidebar.append(&self.place_button(label, icon, file));
+        let trash = file.has_uri_scheme("trash");
+        let button = self.place_button(label, icon, file);
+        if trash {
+            self.setup_trash_menu(&button);
+        }
+        self.sidebar.append(&button);
     }
 
     fn current(&self) -> gio::File {
@@ -599,7 +665,15 @@ impl Window {
     }
 
     fn open_location(&self) {
+        self.row_updates.cancel();
+        if let Some(scrolls) = self.file_scroll.get() {
+            for scroll in scrolls {
+                scroll.cancel();
+            }
+        }
+        self.clear_typeahead();
         self.pending_selection.borrow_mut().clear();
+        self.sync_sort_menu();
         self.grid_layout.take();
         self.close_path_editor();
         self.close_search(false);
@@ -628,50 +702,56 @@ impl Window {
         self.update_breadcrumb(&folder);
         self.cancel_reload();
         self.reload_pending.set(false);
-        self.monitor.replace(
-            folder
-                .monitor_directory(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE)
-                .ok(),
-        );
-        if let Some(monitor) = self.monitor.borrow().as_ref() {
+        self.monitor.take();
+        if !archived && !self.uses_remote_storage(&folder) {
             let weak = self.weak.clone();
-            monitor.connect_changed(move |_, file, other, event| {
-                if let Some(state) = weak.upgrade() {
-                    if event == gio::FileMonitorEvent::Renamed
-                        && let Some(other) = other
-                        && other
-                            .parent()
-                            .is_some_and(|parent| parent.equal(&state.current()))
-                    {
-                        let mut layout = state.layout.borrow_mut();
-                        if let Some(position) = layout.positions.remove(file.uri().as_str()) {
-                            layout.positions.insert(other.uri().to_string(), position);
-                            drop(layout);
-                            state.schedule_save();
-                        }
+            self.monitor
+                .replace(folder_watch::FolderWatch::start(folder, move |event| {
+                    if let Some(state) = weak.upgrade() {
+                        state.on_folder_watch(event);
                     }
-                    if state.reload_timer.borrow().is_none() {
-                        let weak = state.weak.clone();
-                        state
-                            .reload_timer
-                            .replace(Some(glib::timeout_add_local_once(
-                                Duration::from_millis(160),
-                                move || {
-                                    if let Some(state) = weak.upgrade() {
-                                        state.reload_timer.take();
-                                        state.load(false);
-                                    }
-                                },
-                            )));
-                    }
-                }
-            });
+                }));
         }
         self.entries.borrow_mut().clear();
         self.canvas
             .bind(&self.layout.borrow(), &[], self.show_hidden.get());
-        self.store.remove_all();
+        self.store.replace(Vec::new());
         self.load(true);
+    }
+
+    fn on_folder_watch(&self, event: folder_watch::Event) {
+        use folder_watch::Event;
+
+        match event {
+            Event::Ready if self.entries.borrow().is_empty() && self.loader.borrow().is_some() => {
+                return;
+            }
+            Event::Changed(file, Some(other), gio::FileMonitorEvent::Renamed)
+                if other
+                    .parent()
+                    .is_some_and(|parent| parent.equal(&self.current())) =>
+            {
+                let mut layout = self.layout.borrow_mut();
+                if let Some(position) = layout.positions.remove(file.uri().as_str()) {
+                    layout.positions.insert(other.uri().to_string(), position);
+                    drop(layout);
+                    self.schedule_save();
+                }
+            }
+            _ => {}
+        }
+        if self.reload_timer.borrow().is_none() {
+            let weak = self.weak.clone();
+            self.reload_timer.replace(Some(glib::timeout_add_local_once(
+                Duration::from_millis(160),
+                move || {
+                    if let Some(state) = weak.upgrade() {
+                        state.reload_timer.take();
+                        state.load(false);
+                    }
+                },
+            )));
+        }
     }
 
     fn update_breadcrumb(&self, folder: &gio::File) {
@@ -756,6 +836,8 @@ impl Window {
     }
 
     fn cancel_reload(&self) {
+        self.folder_loading.set_visible(false);
+        self.cancel_sort();
         if let Some(timer) = self.reload_timer.take() {
             timer.remove();
         }
@@ -764,21 +846,67 @@ impl Window {
         }
     }
 
+    fn uses_remote_storage(&self, file: &gio::File) -> bool {
+        (!file.is_native() && !file.has_uri_scheme("trash"))
+            || self
+                .kde_mounts
+                .borrow()
+                .iter()
+                .any(|root| file.equal(root) || file.has_prefix(root))
+    }
+
     fn load(&self, loading: bool) {
         if self.loader.borrow().is_some() || (!loading && self.view_motion.borrow().is_some()) {
             self.reload_pending.set(true);
             return;
         }
+        self.cancel_sort();
+        self.folder_loading.set_visible(!loading);
         if loading {
             self.panel.set_visible_child_name("loading");
         }
         let folder = self.current();
+        let remote = self.uses_remote_storage(&folder);
+        let archive = self.archive_for(&folder);
         let weak = self.weak.clone();
         self.loader
             .replace(Some(glib::spawn_future_local(async move {
-                let result = files::read_folder(&folder).await;
+                let mut progressive = false;
+                let mut append = |entries: &[Entry], first_new| {
+                    if loading
+                        && (remote || entries.len() >= 256)
+                        && let Some(state) = weak.upgrade()
+                    {
+                        state.append_listing(&entries[if progressive { first_new } else { 0 }..]);
+                        progressive = true;
+                    }
+                };
+                let result = if let Some(archive) = archive {
+                    archive.scan(&folder, append).await
+                } else {
+                    files::scan_folder(&folder, remote, &mut append).await
+                };
+                let result = match result {
+                    Ok(mut entries) => loop {
+                        let Some(order) = weak.upgrade().map(|state| state.folder_sort()) else {
+                            return;
+                        };
+                        match files::sort_entries(entries, order).await {
+                            Ok(sorted)
+                                if weak
+                                    .upgrade()
+                                    .is_some_and(|state| state.folder_sort() != order) =>
+                            {
+                                entries = sorted;
+                            }
+                            result => break result,
+                        }
+                    },
+                    error => error,
+                };
                 if let Some(state) = weak.upgrade() {
                     state.loader.take();
+                    state.folder_loading.set_visible(false);
                     if !loading && state.view_motion.borrow().is_some() {
                         state.reload_pending.set(true);
                         return;
@@ -802,7 +930,16 @@ impl Window {
                                 drop(layout);
                             }
                             let previous = state.entries.replace(entries);
-                            if loading {
+                            if loading && progressive {
+                                state.folder_origin.take();
+                                let selected = state
+                                    .selected_files(false)
+                                    .into_iter()
+                                    .map(|file| file.uri())
+                                    .collect();
+                                state.update_files();
+                                state.restore_file_selection(&selected);
+                            } else if loading {
                                 state.show_loaded_files(state.folder_origin.take());
                             } else {
                                 state.show_refreshed_files(&previous);
@@ -821,7 +958,10 @@ impl Window {
                             }
                             state.error.set_title(&tr("Could not open folder"));
                             state.error.set_description(Some(&error.to_string()));
-                            if state.search.scope.get().is_none() {
+                            if progressive && state.store.n_items() > 0 {
+                                state.toast(&tr("Some files could not be listed."));
+                                state.resort_folder();
+                            } else if state.search.scope.get().is_none() {
                                 state.panel.set_visible_child_name("error");
                             }
                         }
@@ -833,6 +973,30 @@ impl Window {
             })));
     }
 
+    fn append_listing(&self, entries: &[Entry]) {
+        self.folder_loading.set_visible(true);
+        self.entries.borrow_mut().extend_from_slice(entries);
+        let items = self.file_model_items(entries, &self.layout.borrow());
+        if !items.is_empty() {
+            self.store.append(items);
+            if self.search.scope.get().is_none() {
+                self.panel.set_visible_child_name("files");
+            }
+        }
+    }
+
+    fn file_model_items(&self, entries: &[Entry], layout: &Layout) -> Vec<Entry> {
+        let hide_canvas_items = layout.open && !layout.positions.is_empty();
+        entries
+            .iter()
+            .filter(|entry| self.show_hidden.get() || !entry.is_hidden())
+            .filter(|entry| {
+                !hide_canvas_items || !layout.positions.contains_key(entry.uri().as_str())
+            })
+            .cloned()
+            .collect()
+    }
+
     fn update_files(&self) {
         self.stop_file_motion();
         let entries = self.entries.borrow();
@@ -840,16 +1004,29 @@ impl Window {
         self.canvas.bind(&layout, &entries, self.show_hidden.get());
         self.canvas.mark_cut(&self.file_clipboard);
         self.canvas.draw(&layout, &self.weak);
-        let items: Vec<_> = entries
-            .iter()
-            .filter(|e| self.show_hidden.get() || !e.is_hidden())
-            .filter(|e| !layout.open || !layout.positions.contains_key(e.uri().as_str()))
-            .cloned()
-            .map(glib::BoxedAnyObject::new)
-            .collect();
-        self.store.splice(0, self.store.n_items(), &items);
+        let items = self.file_model_items(&entries, &layout);
+        let empty = items.is_empty();
+        if items.len() > 4096 && self.store.n_items() > 4096 {
+            // Keep GTK's viewport and existing row widgets when reordering a large model.
+            self.selection.unselect_all();
+            let mut bound = Vec::new();
+            for (grid, icons) in [(false, &self.list_icons), (true, &self.grid_icons)] {
+                bound.extend(
+                    icons
+                        .take()
+                        .into_values()
+                        .filter_map(|icon| Some((grid, icon.item.upgrade()?))),
+                );
+            }
+            self.store.update_slots(items);
+            for (grid, item) in bound {
+                self.update_file_row(&item, grid);
+            }
+        } else {
+            self.store.replace(items);
+        }
         if self.search.scope.get().is_none() {
-            self.panel.set_visible_child_name(if items.is_empty() {
+            self.panel.set_visible_child_name(if empty {
                 if layout.open && !layout.positions.is_empty() {
                     "placed"
                 } else {
@@ -869,6 +1046,10 @@ impl Window {
             self.current().uri().to_string(),
             self.layout.borrow().clone(),
         );
+        self.schedule_data_save();
+    }
+
+    fn schedule_data_save(&self) {
         if let Some(timer) = self.save_timer.take() {
             timer.remove();
         }
@@ -898,7 +1079,7 @@ impl Window {
     }
 
     fn activate(&self, position: u32, double_click: bool) {
-        if let Some(entry) = entry_at(&self.store, position) {
+        if let Some(entry) = self.store.entry(position) {
             if double_click {
                 self.open_entry_from_double_click(&entry);
             } else {
@@ -922,18 +1103,48 @@ impl Window {
         if entry.is_folder() {
             self.navigate(entry.file.clone());
         } else if archive::supported(entry) && !self.in_trash() {
-            self.open_archive(entry.file.clone(), None);
+            self.open_archive(entry.file.clone());
         } else {
             self.launch_file(&entry.file, false);
         }
     }
 
     fn launch_file(&self, file: &gio::File, ask: bool) {
+        if self.archive_contains(file) {
+            self.enqueue(operations::Job::Archive {
+                file: file.clone(),
+                password: None,
+                action: archive::Action::Launch { ask },
+            });
+            return;
+        }
         let Some(window) = self.window.upgrade() else {
             return;
         };
+        if !ask {
+            let file = file.clone();
+            let context = gtk::prelude::WidgetExt::display(&window).app_launch_context();
+            let weak = self.weak.clone();
+            glib::spawn_future_local(async move {
+                let result = async {
+                    let app = file
+                        .query_default_handler_future(glib::Priority::DEFAULT)
+                        .await?;
+                    app.launch_uris_future(&[&file.uri()], Some(&context)).await
+                }
+                .await;
+                if let (Err(error), Some(state)) = (result, weak.upgrade()) {
+                    state.toast(&format!(
+                        "{} {}",
+                        tr("Could not open file:"),
+                        glib::markup_escape_text(&error.to_string())
+                    ));
+                }
+            });
+            return;
+        }
         let launcher = gtk::FileLauncher::new(Some(file));
-        launcher.set_always_ask(ask);
+        launcher.set_always_ask(true);
         let weak = self.weak.clone();
         launcher.launch(Some(&window), gio::Cancellable::NONE, move |result| {
             if let (Err(error), Some(state)) = (result, weak.upgrade())
@@ -946,6 +1157,46 @@ impl Window {
 
     fn toast(&self, message: &str) {
         self.toasts.add_toast(adw::Toast::new(message));
+    }
+}
+
+fn loading_indicator(text: &str) -> gtk::Box {
+    let indicator = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let spinner = gtk::Spinner::new();
+    spinner.set_spinning(true);
+    indicator.append(&spinner);
+    indicator.append(&gtk::Label::new(Some(text)));
+    indicator.set_visible(false);
+    indicator
+}
+
+struct ThumbnailActivity(Weak<Window>);
+
+impl Window {
+    fn loading_thumbnail(&self) -> ThumbnailActivity {
+        self.thumbnail_jobs.set(self.thumbnail_jobs.get() + 1);
+        if self.thumbnail_jobs.get() == 1 {
+            let weak = self.weak.clone();
+            glib::timeout_add_local_once(Duration::from_millis(220), move || {
+                if let Some(state) = weak.upgrade()
+                    && state.thumbnail_jobs.get() != 0
+                {
+                    state.thumbnail_loading.set_visible(true);
+                }
+            });
+        }
+        ThumbnailActivity(self.weak.clone())
+    }
+}
+
+impl Drop for ThumbnailActivity {
+    fn drop(&mut self) {
+        if let Some(state) = self.0.upgrade() {
+            state.thumbnail_jobs.set(state.thumbnail_jobs.get() - 1);
+            if state.thumbnail_jobs.get() == 0 {
+                state.thumbnail_loading.set_visible(false);
+            }
+        }
     }
 }
 

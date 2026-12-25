@@ -59,7 +59,7 @@ impl Window {
         } else {
             let selected = self.selection.selection();
             (0..selected.size())
-                .filter_map(|index| views::entry_at(&self.store, selected.nth(index as u32)))
+                .filter_map(|index| self.store.entry(selected.nth(index as u32)))
                 .map(|entry| entry.file)
                 .collect()
         }
@@ -80,6 +80,14 @@ impl Window {
         }
         if cut && files.iter().any(|file| self.archive_contains(file)) {
             self.toast(&tr("Copy files out of the archive before making changes."));
+            return;
+        }
+        if let Some(file) = files.iter().find(|file| self.archive_contains(file)) {
+            self.enqueue(Job::Archive {
+                file: file.clone(),
+                password: None,
+                action: super::archive::Action::Copy { files },
+            });
             return;
         }
         let Some(window) = self.window.upgrade() else {

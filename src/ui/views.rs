@@ -1,16 +1,11 @@
 use super::Window;
 use crate::files::Entry;
 use gtk::{gio, glib, prelude::*};
-use std::rc::Weak;
-
-pub fn scroller(child: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
-    gtk::ScrolledWindow::builder()
-        .child(child)
-        .hexpand(true)
-        .vexpand(true)
-        .hscrollbar_policy(gtk::PolicyType::Never)
-        .build()
-}
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    rc::Weak,
+};
 
 pub fn entry_at(model: &impl IsA<gio::ListModel>, position: u32) -> Option<Entry> {
     let object = model
@@ -21,11 +16,7 @@ pub fn entry_at(model: &impl IsA<gio::ListModel>, position: u32) -> Option<Entry
 }
 
 pub fn update_icon(image: &gtk::Image, entry: &Entry, size: i32) {
-    if let Some(icon) = entry.info.icon() {
-        image.set_from_gicon(&icon);
-    } else {
-        image.set_icon_name(Some("text-x-generic"));
-    }
+    image.set_from_gicon(&entry.icon());
     image.set_pixel_size(size);
 }
 
@@ -102,45 +93,8 @@ pub fn factory(grid: bool, state: Weak<Window>) -> gtk::SignalListItemFactory {
     let bind_state = state.clone();
     factory.connect_bind(move |_, object| {
         let item = object.downcast_ref::<gtk::ListItem>().unwrap();
-        let row = item.child().and_downcast::<gtk::Box>().unwrap();
-        let icon = row.first_child().and_downcast::<gtk::Image>().unwrap();
-        let label = icon.next_sibling().and_downcast::<gtk::Label>().unwrap();
-        let object = item.item().and_downcast::<glib::BoxedAnyObject>().unwrap();
-        let entry = object.borrow::<Entry>();
-        mark_hidden(&row, entry.is_hidden());
-        icon.set_opacity(1.0);
-        label.set_opacity(1.0);
-        let state = bind_state.upgrade();
-        if let Some(state) = &state {
-            let icons = if grid {
-                &state.grid_icons
-            } else {
-                &state.list_icons
-            };
-            icons.borrow_mut().insert(
-                entry.uri().to_string(),
-                super::motion::BoundIcon {
-                    image: icon.downgrade(),
-                    item: item.downgrade(),
-                },
-            );
-        }
-        let cut = state
-            .as_ref()
-            .is_some_and(|state| state.file_clipboard.is_cut(entry.uri().as_str()));
-        update_cut_icon(&row, &icon, &entry, if grid { 48 } else { 24 }, cut);
-        label.set_label(&entry.name());
-        row.set_tooltip_text(Some(&entry.name()));
-        if grid && !cut {
-            load_preview(item, &object, &icon, &entry, bind_state.clone());
-        }
-        if let Some(detail) = label.next_sibling().and_downcast::<gtk::Label>() {
-            detail.set_opacity(1.0);
-            detail.set_label(&if entry.is_folder() {
-                String::new()
-            } else {
-                glib::format_size(entry.info.size().max(0) as u64).to_string()
-            });
+        if let Some(state) = bind_state.upgrade() {
+            state.update_file_row(item, grid);
         }
     });
     factory.connect_unbind(move |_, object| {
@@ -168,6 +122,138 @@ pub fn factory(grid: bool, state: Weak<Window>) -> gtk::SignalListItemFactory {
         }
     });
     factory
+}
+
+#[derive(Default)]
+pub(super) struct RowUpdates {
+    pending: RefCell<VecDeque<PendingRow>>,
+    source: RefCell<Option<glib::SourceId>>,
+}
+
+struct PendingRow {
+    item: glib::WeakRef<gtk::ListItem>,
+    file: gio::File,
+    grid: bool,
+}
+
+impl RowUpdates {
+    pub(super) fn cancel(&self) {
+        if let Some(source) = self.source.take() {
+            source.remove();
+        }
+        self.pending.borrow_mut().clear();
+    }
+}
+
+impl Window {
+    pub(super) fn update_file_row(&self, item: &gtk::ListItem, grid: bool) {
+        if self.store.n_items() < 256 {
+            bind_file_row(item, grid, &self.weak);
+            return;
+        }
+        let Some(object) = item.item().and_downcast::<glib::BoxedAnyObject>() else {
+            return;
+        };
+        let entry = object.borrow::<Entry>();
+        if let Some(row) = item.child()
+            && let Some(icon) = row.first_child().and_downcast::<gtk::Image>()
+            && let Some(label) = icon.next_sibling().and_downcast::<gtk::Label>()
+            && label.text() != entry.name()
+        {
+            // Recycled widgets display the new name before full styling and previews.
+            label.set_label(&entry.name());
+            row.set_tooltip_text(None);
+            icon.set_icon_name(Some(if entry.is_folder() {
+                "folder"
+            } else {
+                "text-x-generic"
+            }));
+            icon.set_pixel_size(if grid { 48 } else { 24 });
+            if let Some(detail) = label.next_sibling().and_downcast::<gtk::Label>() {
+                detail.set_label("");
+            }
+        }
+        // GTK prepares buffers of rows around the viewport. Limit the amount of
+        // widget styling and preview scheduling done in a single main-loop turn.
+        let updates = &self.row_updates;
+        updates.pending.borrow_mut().push_back(PendingRow {
+            item: item.downgrade(),
+            file: entry.file.clone(),
+            grid,
+        });
+        if updates.source.borrow().is_some() {
+            return;
+        }
+        let weak = self.weak.clone();
+        updates.source.replace(Some(glib::idle_add_local(move || {
+            let Some(state) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            let updates = &state.row_updates;
+            let start = std::time::Instant::now();
+            while start.elapsed() < std::time::Duration::from_millis(5) {
+                let next = updates.pending.borrow_mut().pop_front();
+                let Some(row) = next else {
+                    updates.source.take();
+                    return glib::ControlFlow::Break;
+                };
+                if let Some(item) = row.item.upgrade()
+                    && item
+                        .item()
+                        .and_downcast::<glib::BoxedAnyObject>()
+                        .is_some_and(|object| object.borrow::<Entry>().file.equal(&row.file))
+                {
+                    bind_file_row(&item, row.grid, &state.weak);
+                }
+            }
+            glib::ControlFlow::Continue
+        })));
+    }
+}
+
+pub(super) fn bind_file_row(item: &gtk::ListItem, grid: bool, bind_state: &Weak<Window>) {
+    let row = item.child().and_downcast::<gtk::Box>().unwrap();
+    let icon = row.first_child().and_downcast::<gtk::Image>().unwrap();
+    let label = icon.next_sibling().and_downcast::<gtk::Label>().unwrap();
+    let Some(object) = item.item().and_downcast::<glib::BoxedAnyObject>() else {
+        return;
+    };
+    let entry = object.borrow::<Entry>();
+    mark_hidden(&row, entry.is_hidden());
+    icon.set_opacity(1.0);
+    label.set_opacity(1.0);
+    let state = bind_state.upgrade();
+    if let Some(state) = &state {
+        let icons = if grid {
+            &state.grid_icons
+        } else {
+            &state.list_icons
+        };
+        icons.borrow_mut().insert(
+            entry.uri().to_string(),
+            super::motion::BoundIcon {
+                image: icon.downgrade(),
+                item: item.downgrade(),
+            },
+        );
+    }
+    let cut = state
+        .as_ref()
+        .is_some_and(|state| state.file_clipboard.is_cut(entry.uri().as_str()));
+    update_cut_icon(&row, &icon, &entry, if grid { 48 } else { 24 }, cut);
+    label.set_label(&entry.name());
+    row.set_tooltip_text(Some(&entry.name()));
+    if grid && !cut {
+        load_preview(item, &object, &icon, &entry, bind_state.clone());
+    }
+    if let Some(detail) = label.next_sibling().and_downcast::<gtk::Label>() {
+        detail.set_opacity(1.0);
+        detail.set_label(&if entry.is_folder() {
+            String::new()
+        } else {
+            glib::format_size(entry.info.size().max(0) as u64).to_string()
+        });
+    }
 }
 
 pub(super) fn update_cut_icon(
@@ -235,6 +321,31 @@ pub fn status(label: &str, icon: &str) -> adw::StatusPage {
         .build()
 }
 
+#[derive(Default)]
+pub(super) struct GridPreviews {
+    queue: RefCell<VecDeque<GridPreview>>,
+    running: Cell<usize>,
+}
+
+struct GridPreview {
+    entry: Entry,
+    item: glib::WeakRef<gtk::ListItem>,
+    object: glib::WeakRef<glib::BoxedAnyObject>,
+    icon: glib::WeakRef<gtk::Image>,
+}
+
+impl GridPreview {
+    fn is_bound(&self) -> bool {
+        self.object.upgrade().is_some_and(|object| {
+            self.item.upgrade().and_then(|item| item.item()) == Some(object.clone().upcast()) && {
+                let entry = object.borrow::<Entry>();
+                entry.file.equal(&self.entry.file)
+                    && !super::preview::source_changed(&entry, &self.entry)
+            }
+        })
+    }
+}
+
 fn load_preview(
     item: &gtk::ListItem,
     object: &glib::BoxedAnyObject,
@@ -242,44 +353,80 @@ fn load_preview(
     entry: &Entry,
     state: Weak<Window>,
 ) {
-    let entry = entry.clone();
-    let item = item.downgrade();
-    let object = object.downgrade();
-    let icon = icon.downgrade();
-    glib::spawn_future_local(async move {
-        let still_visible = || {
-            item.upgrade().and_then(|item| item.item())
-                == object.upgrade().map(|object| object.upcast())
-        };
-        if !still_visible() {
-            return;
-        }
-        let Some(preview) = super::preview::load(&entry, false).await else {
-            return;
-        };
-        while still_visible() {
-            let Some(icon) = icon.upgrade() else {
-                return;
-            };
-            if icon
-                .parent()
-                .is_some_and(|row| row.has_css_class("cut-item"))
-            {
-                return;
-            }
-            let landing = icon.opacity() == 0.0
-                && state
-                    .upgrade()
-                    .is_some_and(|state| state.view_motion.borrow().is_some());
-            if !landing {
-                icon.set_paintable(Some(&gtk::gdk::Texture::for_pixbuf(&preview)));
-                return;
-            }
-            drop(icon);
-            // Keep the live image identical to the captured one through the handoff.
-            glib::timeout_future(std::time::Duration::from_millis(30)).await;
-        }
+    if !super::preview::available(entry) {
+        return;
+    }
+    let Some(state) = state.upgrade() else { return };
+    if state.uses_remote_storage(&entry.file) || state.archive_contains(&entry.file) {
+        return;
+    }
+    let mut queue = state.grid_previews.queue.borrow_mut();
+    if queue.len() >= 128 {
+        queue.retain(GridPreview::is_bound);
+    }
+    queue.push_back(GridPreview {
+        entry: entry.clone(),
+        item: item.downgrade(),
+        object: object.downgrade(),
+        icon: icon.downgrade(),
     });
+    drop(queue);
+    state.run_grid_previews();
+}
+
+impl Window {
+    fn run_grid_previews(&self) {
+        const PARALLEL_PREVIEWS: usize = 3;
+        let jobs = &self.grid_previews;
+        while jobs.running.get() < PARALLEL_PREVIEWS {
+            let Some(job) = jobs.queue.borrow_mut().pop_back() else {
+                break;
+            };
+            if !job.is_bound() {
+                continue;
+            }
+            jobs.running.set(jobs.running.get() + 1);
+            let weak = self.weak.clone();
+            glib::spawn_future_local(async move {
+                let preview = if job.is_bound() {
+                    let activity = weak.upgrade().map(|state| state.loading_thumbnail());
+                    let preview = super::preview::load(&job.entry, false).await;
+                    drop(activity);
+                    preview
+                } else {
+                    None
+                };
+                if let Some(state) = weak.upgrade() {
+                    let running = &state.grid_previews.running;
+                    running.set(running.get() - 1);
+                    state.run_grid_previews();
+                }
+                let Some(preview) = preview else { return };
+                while job.is_bound() {
+                    let Some(icon) = job.icon.upgrade() else {
+                        return;
+                    };
+                    if icon
+                        .parent()
+                        .is_some_and(|row| row.has_css_class("cut-item"))
+                    {
+                        return;
+                    }
+                    let landing = icon.opacity() == 0.0
+                        && weak
+                            .upgrade()
+                            .is_some_and(|state| state.view_motion.borrow().is_some());
+                    if !landing {
+                        icon.set_paintable(Some(&gtk::gdk::Texture::for_pixbuf(&preview)));
+                        return;
+                    }
+                    drop(icon);
+                    // Keep the live image identical to the captured one through the handoff.
+                    glib::timeout_future(std::time::Duration::from_millis(30)).await;
+                }
+            });
+        }
+    }
 }
 
 pub(super) fn mark_hidden(widget: &impl IsA<gtk::Widget>, hidden: bool) {

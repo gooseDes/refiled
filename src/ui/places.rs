@@ -165,6 +165,7 @@ impl Window {
         }
         menu.append_submenu(Some(&tr("Appearance")), &appearance);
         let settings = gio::Menu::new();
+        settings.append(Some(&tr("Smooth Scrolling")), Some("win.smooth-scroll"));
         settings.append(Some(&tr("KDE Connect")), Some("win.kde-connect"));
         menu.append_submenu(Some(&tr("Settings")), &settings);
         let bookmarks = gio::Menu::new();
@@ -196,6 +197,7 @@ impl Window {
         });
         window.add_action(&hidden);
         self.setup_kde_connect(&window);
+        self.setup_smooth_scroll(&window);
 
         let theme = self.data.borrow().theme.clone();
         let theme = if theme.is_empty() { "system" } else { &theme };
@@ -574,7 +576,7 @@ impl Window {
         }));
     }
 
-    fn confirm_empty_trash(&self) {
+    pub(super) fn confirm_empty_trash(&self) {
         let window = self.window.upgrade();
         let dialog = adw::MessageDialog::new(
             window.as_ref(),

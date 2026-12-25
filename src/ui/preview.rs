@@ -8,32 +8,29 @@ const PREVIEW_SIZE: i32 = 128;
 pub(super) fn source_changed(previous: &Entry, next: &Entry) -> bool {
     previous.info.size() != next.info.size()
         || previous.info.file_type() != next.info.file_type()
-        || previous.info.content_type() != next.info.content_type()
+        || previous.content_type() != next.content_type()
         || previous.info.attribute_uint64("time::modified")
             != next.info.attribute_uint64("time::modified")
         || previous.info.attribute_uint32("time::modified-usec")
             != next.info.attribute_uint32("time::modified-usec")
-        || cached(previous) != cached(next)
 }
 
-fn cached(entry: &Entry) -> Option<gio::File> {
-    entry
-        .info
-        .attribute_byte_string("thumbnail::path")
-        .filter(|_| entry.info.boolean("thumbnail::is-valid"))
+async fn cached(file: &gio::File) -> Option<gio::File> {
+    let info = file
+        .query_info_future(
+            "thumbnail::path,thumbnail::is-valid",
+            gio::FileQueryInfoFlags::NONE,
+            glib::Priority::LOW,
+        )
+        .await
+        .ok()?;
+    info.attribute_byte_string("thumbnail::path")
+        .filter(|_| info.boolean("thumbnail::is-valid"))
         .map(gio::File::for_path)
 }
 
 pub(super) fn available(entry: &Entry) -> bool {
-    entry.info.file_type() == gio::FileType::Regular
-        && (cached(entry).is_some()
-            || (entry.file.is_native()
-                && entry.info.content_type().is_some_and(|mime| {
-                    mime == "application/pdf"
-                        || mime.starts_with("audio/")
-                        || mime.starts_with("video/")
-                        || (mime.starts_with("image/") && entry.info.size() <= MAX_IMAGE_BYTES)
-                })))
+    entry.file.is_native() && entry.info.file_type() == gio::FileType::Regular
 }
 
 pub(super) async fn load(entry: &Entry, canvas: bool) -> Option<pixbuf::Pixbuf> {
@@ -41,14 +38,13 @@ pub(super) async fn load(entry: &Entry, canvas: bool) -> Option<pixbuf::Pixbuf> 
         return None;
     }
     let size = if canvas { PREVIEW_SIZE } else { 64 };
-    if let Some(file) = cached(entry)
-        && let Ok(stream) = file.read_future(glib::Priority::LOW).await
-        && let Some(preview) = decode(&stream, size).await
+    if let Some(file) = cached(&entry.file).await
+        && let Some(preview) = decode_file(file, size).await
     {
         return Some(preview);
     }
 
-    let content = entry.info.content_type()?;
+    let content = entry.content_type()?;
     let path = entry.file.path()?;
     let direct = if canvas {
         content.starts_with("image/") && entry.info.size() <= MAX_IMAGE_BYTES
@@ -59,10 +55,7 @@ pub(super) async fn load(entry: &Entry, canvas: bool) -> Option<pixbuf::Pixbuf> 
                 "image/jpeg" | "image/png" | "image/webp" | "image/gif"
             )
     };
-    if direct
-        && let Ok(stream) = entry.file.read_future(glib::Priority::LOW).await
-        && let Some(preview) = decode(&stream, size).await
-    {
+    if direct && let Some(preview) = decode_file(entry.file.clone(), size).await {
         return Some(preview);
     }
     if !canvas {
@@ -137,11 +130,45 @@ pub(super) async fn load(entry: &Entry, canvas: bool) -> Option<pixbuf::Pixbuf> 
     preview_command(program, args).await
 }
 
-async fn decode(stream: &impl IsA<gio::InputStream>, size: i32) -> Option<pixbuf::Pixbuf> {
-    let image = pixbuf::Pixbuf::from_stream_at_scale_future(stream, size, size, true)
-        .await
-        .ok()?;
+async fn decode_file(file: gio::File, size: i32) -> Option<pixbuf::Pixbuf> {
+    decode_off_thread(move || {
+        let stream = file.read(gio::Cancellable::NONE).ok()?;
+        decode(&stream, size)
+    })
+    .await
+}
+
+fn decode(stream: &impl IsA<gio::InputStream>, size: i32) -> Option<pixbuf::Pixbuf> {
+    let image =
+        pixbuf::Pixbuf::from_stream_at_scale(stream, size, size, true, gio::Cancellable::NONE)
+            .ok()?;
     Some(image.apply_embedded_orientation().unwrap_or(image))
+}
+
+async fn decode_off_thread(
+    load: impl FnOnce() -> Option<pixbuf::Pixbuf> + Send + 'static,
+) -> Option<pixbuf::Pixbuf> {
+    let (bytes, alpha, width, height, stride) = gio::spawn_blocking(move || {
+        let image = load()?;
+        Some((
+            image.read_pixel_bytes(),
+            image.has_alpha(),
+            image.width(),
+            image.height(),
+            image.rowstride(),
+        ))
+    })
+    .await
+    .ok()??;
+    Some(pixbuf::Pixbuf::from_bytes(
+        &bytes,
+        pixbuf::Colorspace::Rgb,
+        alpha,
+        8,
+        width,
+        height,
+        stride,
+    ))
 }
 
 async fn preview_command<'a>(
@@ -172,7 +199,8 @@ async fn preview_command<'a>(
     if !process.is_successful() || bytes.is_empty() {
         return None;
     }
-    decode(&gio::MemoryInputStream::from_bytes(&bytes), PREVIEW_SIZE).await
+    decode_off_thread(move || decode(&gio::MemoryInputStream::from_bytes(&bytes), PREVIEW_SIZE))
+        .await
 }
 
 pub(super) fn show(icon: &gtk::Image, preview: &pixbuf::Pixbuf, size: i32) {
