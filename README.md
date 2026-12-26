@@ -108,21 +108,29 @@ The project uses GTK 4.12+, libadwaita 1.5+, and GLib/GIO 2.72+. On another dist
 | Open the canvas | Use the toolbar toggle, or drop a folder at the left edge of the file pane while the canvas is closed. |
 | Place or unplace an item | Drag it between the canvas and the file pane. |
 | Move the camera | Drag the background. Use Ctrl+scroll to zoom and **Show all canvas items** to fit the layout. |
+| Resize icons or zoom | Use Ctrl+plus, Ctrl+minus, or Ctrl+scroll. In the file pane they resize icons. On the canvas they change the zoom. |
+| Go back with a touchpad | Swipe horizontally to the right with two fingers. Release when the arrow takes on the accent color, or reverse the swipe to cancel. |
 | Select files | Ctrl+A selects items in the focused pane. On the canvas, Ctrl+click toggles an item and Shift+drag selects a rectangle. |
 | Use the file clipboard | Ctrl+C copies, Ctrl+X marks items to move, and Ctrl+V pastes into the open folder. |
 | Use folder commands | Right-click the background to create a file or folder, open a terminal, paste, or show properties. |
+| Open another window | Press Ctrl+N to open the current folder in a new window. Right-click a folder, archive, or sidebar location to open that location in a new window. |
+| Manage sidebar locations | Right-click a bookmark, drive, or device for opening options and properties. The Trash menu also offers **Empty Trash…**. |
 | Keep notes | Right-click the canvas background to create a note. Double-click a note to edit it. |
 | Convert a local file | Right-click a supported file and choose **Convert To…**. Refiled saves the result beside the source with a unique name. |
 | Inspect a folder | Click for a scrollable preview, double-click to enter, or press Esc to dismiss the preview. Drag an item from the preview to move it up into the current folder. |
 | Browse an archive | Double-click a local archive to browse its contents. Refiled reads the archive listing first and decompresses the selected items when you open or copy them. |
 | Extract an archive | Right-click a local archive and choose **Extract Here** or **Extract To…**. Files already at the destination keep their names. When extracting beside an archive on the canvas, the new items appear around it. |
 | Sort files | Use **Sort files** in the toolbar to sort by name, modification date, size, or file type. Choose the direction and whether folders come first. Refiled remembers the choices for each folder. |
-| Use KDE Connect | Enable **Settings → KDE Connect** in Refiled's main menu. Right-click local files and choose **Send to Device…**, or click a paired device in the sidebar to browse its shared folders. |
+| Use KDE Connect | Enable **KDE Connect** under **Settings → Devices**. Right-click local files and choose **Send to Device…**, or click a paired device in the sidebar to browse its shared folders. |
 | Move items on disk | Drop or throw an item or selection toward a highlighted folder. Click a flying item to stop it. Ctrl+Z undoes the last group of moves. |
 | Edit the path | Click the empty part of the path bar or press Ctrl+L. Use the arrow keys to pick a suggestion, Tab to complete it, Enter to open the location, or Esc to leave the editor. |
 | Find by typing | Type the start of a name to select an item in the current folder, including items on the canvas. Use Up and Down to cycle through matches, Enter to open the selected item, or Esc to dismiss the query. |
-| Change scrolling behavior | Toggle **Smooth Scrolling** in the main menu under **Settings**. The setting applies to mouse-wheel scrolling and jumps to matching files. |
+| Open settings | Choose **Settings…** in the main menu or press Ctrl+comma. The General page includes the color scheme, dialog blur, hidden files, smooth scrolling, and icon size. |
+| Use Material 3 Expressive | Turn on **Material 3 Expressive** under **Settings → General → Appearance** and choose a **Palette Color**. Refiled generates light and dark palettes from this color and saves it for future sessions. |
+| Follow Caelestia | Turn on **Sync with Caelestia** in the same section to apply Caelestia’s palette and light or dark mode live. Refiled uses your saved appearance settings when the Caelestia palette is unavailable. |
+| Use rounded icons | Turn on **Material Symbols Rounded Filled** under **Settings → General → Appearance**. This works with either interface style. |
 | Search | Ctrl+F searches the current folder and its descendants. Ctrl+Shift+F searches the device and mounted drives. |
+| Speed up global search | Enable **Index Local File Names** under **Settings → Search**. Refiled builds a local cache of file names in the background and searches removable or remote drives on demand. |
 | Rename or move to Trash | Press F2 to rename a selected item or Delete to move the selection to Trash. |
 | Create a file or folder | Ctrl+Alt+N creates a file and Ctrl+Shift+N creates a folder. Enter confirms the name and Esc closes the dialog. |
 | Navigate and inspect | Alt+Left and Alt+Right navigate history, Alt+Up goes to the parent folder, F5 or Ctrl+R refreshes, Alt+Enter opens Properties, and Ctrl+Shift+T opens a terminal. |
@@ -140,6 +148,8 @@ Conversion supports common image, video and audio formats, audio extraction, and
 Archive previews are read-only. Refiled uses 7-Zip and Bubblewrap to read local ZIP, 7z, RAR, TAR and related formats. Selecting an item for opening or copying unpacks it into a private runtime directory. Compressed TAR files need an initial decompression pass to read the inner TAR listing, and solid archives may need to decode a larger block to extract one file. Preview and extraction keep regular files and directories. Password-protected ZIP and 7z archives prompt when their listing or selected content requires a password. RAR availability depends on the installed 7-Zip build. Debian provides its RAR add-on as `7zip-rar`.
 
 KDE Connect integration is off by default. Install KDE Connect and pair the devices there first. File browsing also needs SSHFS on the computer and the peer's filesystem sharing plugin with storage access granted. To send files, the peer must have its sharing plugin enabled.
+
+Recently opened folders are cached for the current session and refreshed in the background when revisited. The optional global name index is stored in `${XDG_CACHE_HOME:-~/.cache}/refiled/name-index-v1.json`. Refiled periodically rebuilds it while indexing is enabled. Hidden subfolders are searched on demand when hidden files are shown. Local changes outside open folders can take until the next pass to appear in indexed results.
 
 Large and remote folders display entries while they load and finish sorting after the scan. Remote files use icons for browsing. Press F5 to refresh after changing files on the connected device.
 

@@ -44,6 +44,7 @@ install -Dm755 "$binary" "$payload/usr/bin/refiled"
 install -Dm644 "data/$app_id.desktop" "$payload/usr/share/applications/$app_id.desktop"
 install -Dm644 "data/$app_id.png" "$payload/usr/share/icons/hicolor/256x256/apps/$app_id.png"
 install -Dm644 LICENSE "$payload/usr/share/licenses/refiled-bin/LICENSE"
+install -Dm644 data/material-symbols/LICENSE "$payload/usr/share/licenses/refiled-bin/Material-Symbols"
 
 archive="refiled-$version-$arch.tar.gz"
 tar --owner=0 --group=0 --numeric-owner -C "$payload" -czf "$stage/$archive" usr

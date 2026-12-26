@@ -69,25 +69,7 @@ pub fn factory(grid: bool, state: Weak<Window>) -> gtk::SignalListItemFactory {
                 from_folder: None,
             })
         }));
-        let weak_item = item.downgrade();
-        let weak = setup_state.clone();
-        let click = gtk::GestureClick::new();
-        click.set_button(3);
-        click.connect_pressed(move |click, _, x, y| {
-            if let (Some(window), Some(item)) = (weak.upgrade(), weak_item.upgrade())
-                && let Some(entry) = item.item().and_downcast::<glib::BoxedAnyObject>()
-            {
-                click.set_state(gtk::EventSequenceState::Claimed);
-                window.file_menu(
-                    &item.child().unwrap(),
-                    &entry.borrow::<Entry>(),
-                    x,
-                    y,
-                    false,
-                );
-            }
-        });
-        row.add_controller(click);
+        Window::file_row_menu(&row, item, setup_state.clone());
         item.set_child(Some(&row));
     });
     let bind_state = state.clone();
@@ -168,7 +150,7 @@ impl Window {
             } else {
                 "text-x-generic"
             }));
-            icon.set_pixel_size(if grid { 48 } else { 24 });
+            icon.set_pixel_size(self.file_icon_size(grid));
             if let Some(detail) = label.next_sibling().and_downcast::<gtk::Label>() {
                 detail.set_label("");
             }
@@ -234,13 +216,17 @@ pub(super) fn bind_file_row(item: &gtk::ListItem, grid: bool, bind_state: &Weak<
             super::motion::BoundIcon {
                 image: icon.downgrade(),
                 item: item.downgrade(),
+                preview: None,
             },
         );
     }
     let cut = state
         .as_ref()
         .is_some_and(|state| state.file_clipboard.is_cut(entry.uri().as_str()));
-    update_cut_icon(&row, &icon, &entry, if grid { 48 } else { 24 }, cut);
+    let size = state.as_ref().map_or(if grid { 48 } else { 24 }, |state| {
+        state.file_icon_size(grid)
+    });
+    update_cut_icon(&row, &icon, &entry, size, cut);
     label.set_label(&entry.name());
     row.set_tooltip_text(Some(&entry.name()));
     if grid && !cut {
@@ -290,18 +276,22 @@ pub(super) fn refresh_cut_icon(
         return;
     };
     let entry = object.borrow::<Entry>();
-    update_cut_icon(&row, icon, &entry, if grid { 48 } else { 24 }, cut);
+    update_cut_icon(&row, icon, &entry, icon.pixel_size(), cut);
     if grid && !cut {
         load_preview(item, &object, icon, &entry, state);
     }
 }
 
 pub fn place(label: &str, icon: &str) -> gtk::Button {
+    place_with_icon(label, &gio::ThemedIcon::new(icon))
+}
+
+pub fn place_with_icon(label: &str, icon: &impl IsA<gio::Icon>) -> gtk::Button {
     let button = gtk::Button::new();
     button.add_css_class("flat");
     button.add_css_class("place");
     let content = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-    content.append(&gtk::Image::from_icon_name(icon));
+    content.append(&gtk::Image::from_gicon(icon));
     content.append(
         &gtk::Label::builder()
             .label(label)
@@ -417,7 +407,16 @@ impl Window {
                             .upgrade()
                             .is_some_and(|state| state.view_motion.borrow().is_some());
                     if !landing {
-                        icon.set_paintable(Some(&gtk::gdk::Texture::for_pixbuf(&preview)));
+                        if let Some(state) = weak.upgrade()
+                            && let Some(bound) = state
+                                .grid_icons
+                                .borrow_mut()
+                                .get_mut(job.entry.uri().as_str())
+                            && bound.image.upgrade().as_ref() == Some(&icon)
+                        {
+                            bound.preview = Some(preview.clone());
+                            super::preview::show(&icon, &preview, icon.pixel_size());
+                        }
                         return;
                     }
                     drop(icon);

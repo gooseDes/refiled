@@ -32,6 +32,7 @@ strip --strip-unneeded "$package/usr/bin/refiled"
 install -Dm644 "data/$app_id.desktop" "$package/usr/share/applications/$app_id.desktop"
 install -Dm644 "data/$app_id.png" "$package/usr/share/icons/hicolor/256x256/apps/$app_id.png"
 install -Dm644 LICENSE "$package/usr/share/doc/refiled/copyright"
+install -Dm644 data/material-symbols/LICENSE "$package/usr/share/doc/refiled/Material-Symbols"
 
 cp packaging/debian/control.in "$stage/debian/control"
 depends=$(cd -- "$stage" && dpkg-shlibdeps -O -edebian/refiled/usr/bin/refiled)

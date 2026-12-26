@@ -36,15 +36,12 @@ impl Window {
         let Some(parent) = self.window.upgrade() else {
             return;
         };
-        let dialog = adw::Window::builder()
+        let dialog = adw::Dialog::builder()
             .title(tr("Properties"))
-            .transient_for(&parent)
-            .modal(true)
-            .default_width(470)
-            .default_height(485)
+            .content_width(470)
+            .content_height(485)
             .build();
         let header = adw::HeaderBar::builder()
-            .decoration_layout(":close")
             .show_start_title_buttons(false)
             .title_widget(&gtk::Box::builder().visible(false).build())
             .build();
@@ -60,6 +57,10 @@ impl Window {
         open.add_css_class("flat");
         open.set_visible(false);
         header.pack_end(&open);
+        let open_new = icon_button("window-new-symbolic", &tr("Open in New Window"));
+        open_new.add_css_class("flat");
+        open_new.set_visible(false);
+        header.pack_end(&open_new);
 
         let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
         body.append(&header);
@@ -67,7 +68,7 @@ impl Window {
         sheet.add_css_class("properties-sheet");
         let scroller = self.scroller(&sheet);
         body.append(&scroller);
-        dialog.set_content(Some(&body));
+        dialog.set_child(Some(&body));
 
         let icon = gtk::Image::from_icon_name("text-x-generic");
         icon.set_pixel_size(80);
@@ -150,7 +151,11 @@ impl Window {
             };
             let directory = info.file_type() == gio::FileType::Directory;
             title.set_label(&info.display_name());
-            if let Some(gicon) = info.icon() {
+            if let Some(gicon) = directory
+                .then(|| crate::files::special_folder_icon(&file, false))
+                .flatten()
+                .or_else(|| info.icon())
+            {
                 icon.set_from_gicon(&gicon);
             }
             populate_date(&modified_row, &modified, info.modification_date_time());
@@ -161,6 +166,22 @@ impl Window {
                 file: file.clone(),
                 info: info.clone(),
             };
+            if !file.has_uri_scheme("trash") && (directory || super::archive::supported(&entry))
+                || file.uri() == "trash:///"
+            {
+                open_new.set_visible(true);
+                let weak = weak.clone();
+                let dialog_ref = dialog_ref.clone();
+                let entry = entry.clone();
+                open_new.connect_clicked(move |_| {
+                    if let Some(dialog) = dialog_ref.upgrade() {
+                        dialog.close();
+                    }
+                    if let Some(state) = weak.upgrade() {
+                        state.open_entry_in_new_window(&entry);
+                    }
+                });
+            }
             open.connect_clicked(move |_| {
                 if let Some(dialog) = dialog_ref.upgrade() {
                     dialog.close();
@@ -210,11 +231,8 @@ impl Window {
             }
             spinner.set_visible(false);
         });
-        dialog.connect_close_request(move |_| {
-            task.abort();
-            glib::Propagation::Proceed
-        });
-        dialog.present();
+        dialog.connect_closed(move |_| task.abort());
+        dialog.present(Some(&parent));
     }
 }
 

@@ -12,6 +12,7 @@ const SWITCH_SECONDS: f64 = 0.22;
 const OPEN_SECONDS: f64 = 0.24;
 const REFLOW_SECONDS: f64 = 0.17;
 const MAX_DELAY: f64 = 0.038;
+const MAX_SPRITE_ITEMS: usize = 48;
 
 mod surface {
     use gtk::{glib, graphene, gsk, prelude::*, subclass::prelude::*};
@@ -72,9 +73,12 @@ impl FlightSurface {
         surface
     }
 
-    fn paint(&self, sprites: Vec<surface::Sprite>) {
+    fn paint(&self, fill: impl FnOnce(&mut Vec<surface::Sprite>)) {
         use gtk::subclass::prelude::ObjectSubclassIsExt;
-        self.imp().frame.replace(sprites);
+        let mut sprites = self.imp().frame.borrow_mut();
+        sprites.clear();
+        fill(&mut sprites);
+        drop(sprites);
         self.queue_draw();
     }
 }
@@ -89,6 +93,7 @@ impl Placement {
     fn moved_from(self, previous: Self) -> bool {
         self.icon.center.minus(previous.icon.center).length() > 1.0
             || self.label.minus(previous.label).length() > 1.0
+            || (self.icon.size - previous.icon.size).abs() > 1.0
     }
 }
 
@@ -104,6 +109,8 @@ pub(super) struct GridLayout {
     width: i32,
     left: f32,
     scroll: f64,
+    icon_size: i32,
+    items: u32,
     placements: HashMap<String, (u32, Placement)>,
 }
 
@@ -113,7 +120,7 @@ enum Scene {
     Reflow(HashMap<String, Placement>),
     Refresh {
         origins: HashMap<String, Placement>,
-        added: HashSet<String>,
+        before: HashSet<glib::GString>,
     },
 }
 
@@ -130,6 +137,7 @@ struct MovingCell {
     to: Placement,
     delay: f64,
     fade_in: bool,
+    landed: Cell<bool>,
 }
 
 struct Stage {
@@ -154,18 +162,23 @@ impl Stage {
 
     fn prepare(&self, window: &Window, scene: &Scene) {
         let mut cells = self.cells.borrow_mut();
-        for (uri, target) in window.visible_cells() {
+        let mut visible: Vec<_> = window.visible_cells().into_iter().collect();
+        visible.sort_by_key(|(_, cell)| cell.position);
+        for (uri, target) in visible {
+            if cells.len() >= MAX_SPRITE_ITEMS {
+                break;
+            }
             let to = target.placement;
             let (from, delay, fade_in) = match scene {
                 Scene::Switch(origins) | Scene::Reflow(origins) => match origins.get(&uri) {
-                    Some(source) => (*source, 0.0, false),
-                    None => continue,
+                    Some(source) if to.moved_from(*source) => (*source, 0.0, false),
+                    _ => continue,
                 },
-                Scene::Refresh { origins, added } => {
+                Scene::Refresh { origins, before } => {
                     if let Some(source) = origins.get(&uri).filter(|source| to.moved_from(**source))
                     {
                         (*source, 0.0, false)
-                    } else if added.contains(&uri) {
+                    } else if !before.contains(uri.as_str()) {
                         let offset = Point::new(0.0, 15.0);
                         (
                             Placement {
@@ -226,6 +239,7 @@ impl Stage {
                 to,
                 delay,
                 fade_in,
+                landed: Cell::new(false),
             });
         }
         self.viewport.set_opacity(1.0);
@@ -234,48 +248,48 @@ impl Stage {
 
     fn draw(&self, elapsed: f64, duration: f64, opening: bool) {
         let cells = self.cells.borrow();
-        let mut sprites = Vec::with_capacity(cells.len() * 2);
-        for cell in &*cells {
-            let t = ((elapsed - cell.delay) / duration).clamp(0.0, 1.0);
-            let placement = flight_pose(cell.from, cell.to, t, opening);
-            cell.current.set(placement);
-            if t >= 1.0 {
-                cell.reveal();
-                continue;
-            }
-            let scale = placement.icon.size / cell.to.icon.size;
-            let top_left = placement
-                .icon
-                .center
-                .minus(cell.icon_half_size.scale(scale));
-            let reveal = if cell.fade_in {
-                (t * 2.5).min(1.0)
-            } else if opening {
-                (0.38 + t * 4.0).min(1.0)
-            } else {
-                1.0
-            };
-            sprites.push(surface::Sprite {
-                node: cell.icon_node.clone(),
-                x: top_left.x as f32,
-                y: top_left.y as f32,
-                scale: scale as f32,
-                opacity: reveal,
-            });
-            if let Some(node) = &cell.label_node {
+        self.surface.paint(|sprites| {
+            for cell in &*cells {
+                if cell.landed.get() {
+                    continue;
+                }
+                let t = ((elapsed - cell.delay) / duration).clamp(0.0, 1.0);
+                let placement = flight_pose(cell.from, cell.to, t, opening);
+                cell.current.set(placement);
+                if t >= 1.0 {
+                    cell.reveal();
+                    continue;
+                }
+                let scale = placement.icon.size / cell.to.icon.size;
+                let top_left = placement
+                    .icon
+                    .center
+                    .minus(cell.icon_half_size.scale(scale));
+                let reveal = if cell.fade_in {
+                    (t * 2.5).min(1.0)
+                } else if opening {
+                    (0.38 + t * 4.0).min(1.0)
+                } else {
+                    1.0
+                };
                 sprites.push(surface::Sprite {
-                    node: node.clone(),
-                    x: placement.label.x as f32,
-                    y: placement.label.y as f32,
-                    scale: 1.0,
-                    opacity: if opening { (t * 2.6).min(1.0) } else { reveal },
+                    node: cell.icon_node.clone(),
+                    x: top_left.x as f32,
+                    y: top_left.y as f32,
+                    scale: scale as f32,
+                    opacity: reveal,
                 });
+                if let Some(node) = &cell.label_node {
+                    sprites.push(surface::Sprite {
+                        node: node.clone(),
+                        x: placement.label.x as f32,
+                        y: placement.label.y as f32,
+                        scale: 1.0,
+                        opacity: if opening { (t * 2.6).min(1.0) } else { reveal },
+                    });
+                }
             }
-            if let Some(detail) = &cell.detail {
-                detail.set_opacity(((t - 0.40) / 0.53).clamp(0.0, 1.0));
-            }
-        }
-        self.surface.paint(sprites);
+        });
     }
 
     fn finish(&self) {
@@ -284,12 +298,15 @@ impl Stage {
         for cell in self.cells.take() {
             cell.reveal();
         }
-        self.surface.paint(Vec::new());
+        self.surface.paint(|_| {});
     }
 }
 
 impl MovingCell {
     fn reveal(&self) {
+        if self.landed.replace(true) {
+            return;
+        }
         self.icon.set_opacity(1.0);
         if let Some(label) = &self.label {
             label.set_opacity(1.0);
@@ -480,18 +497,39 @@ impl Window {
         if width <= 0 {
             return;
         }
+        let scroll = viewport
+            .downcast_ref::<gtk::ScrolledWindow>()
+            .map_or(0.0, |window| window.vadjustment().value());
+        let icon_size = self.file_icon_size(true);
+        let items = self.store.n_items();
+        if let Some(previous) = self.grid_layout.borrow_mut().as_mut()
+            && previous.width == width
+            && (previous.left - bounds.x()).abs() < 0.5
+            && previous.icon_size == icon_size
+            && previous.items == items
+        {
+            if (previous.scroll - scroll).abs() >= 0.5 {
+                // Scrolling does not move items to new grid positions. Rebuild the
+                // baseline once layout settles instead of collecting bounds each frame.
+                previous.scroll = scroll;
+                previous.placements.clear();
+                return;
+            }
+            if !previous.placements.is_empty() {
+                return;
+            }
+        }
         let placements = self
             .visible_cells()
             .into_iter()
             .map(|(uri, cell)| (uri, (cell.position, cell.placement)))
             .collect();
-        let scroll = viewport
-            .downcast_ref::<gtk::ScrolledWindow>()
-            .map_or(0.0, |window| window.vadjustment().value());
         let current = GridLayout {
             width,
             left: bounds.x(),
             scroll,
+            icon_size,
+            items,
             placements,
         };
         let previous = self.grid_layout.replace(Some(current));
@@ -573,28 +611,37 @@ impl Window {
                 .iter()
                 .zip(previous)
                 .any(|(new, old)| !new.file.equal(&old.file));
-        let animate = changed && motion::enabled(&self.body) && self.search.scope.get().is_none();
-        let added = if animate {
-            let previous_uris: HashSet<_> = previous.iter().map(crate::files::Entry::uri).collect();
-            current
+        if !changed
+            && self.panel.visible_child_name().as_deref() != Some("error")
+            && current
                 .iter()
-                .map(crate::files::Entry::uri)
-                .filter(|uri| !previous_uris.contains(uri))
-                .map(|uri| uri.to_string())
-                .collect()
+                .zip(previous)
+                .all(|(new, old)| super::file_model::same_metadata(old, new))
+        {
+            return;
+        }
+        let animate = changed && motion::enabled(&self.body) && self.search.scope.get().is_none();
+        let before = if animate {
+            previous.iter().map(crate::files::Entry::uri).collect()
         } else {
             HashSet::new()
         };
-        drop(current);
-        let origins: HashMap<_, _> = if animate {
+        let current_count = current.len();
+        let removing = current_count < previous.len();
+        let visible = if animate || removing {
             self.visible_cells()
-                .into_iter()
-                .map(|(uri, cell)| (uri, cell.placement))
-                .collect()
         } else {
             HashMap::new()
         };
-        let animate = animate && (!origins.is_empty() || !added.is_empty());
+        let focus_neighbor = removing
+            .then(|| self.focus_after_removal(&visible, &current))
+            .flatten();
+        drop(current);
+        let origins: HashMap<_, _> = visible
+            .into_iter()
+            .map(|(uri, cell)| (uri, cell.placement))
+            .collect();
+        let animate = animate && (!origins.is_empty() || current_count > 0);
         let previous_picture = if animate {
             self.freeze_viewport()
         } else {
@@ -605,17 +652,70 @@ impl Window {
             self.panel
                 .set_transition_type(gtk::StackTransitionType::None);
         }
+        if let Some((Some(row), _)) = &focus_neighbor {
+            // GTK can scroll to the first row when the focused widget disappears.
+            row.grab_focus();
+        }
         self.update_files();
         self.restore_file_selection(&selected);
+        if let Some((None, position)) = focus_neighbor
+            && self.store.n_items() != 0
+        {
+            self.scroll_file_view(
+                position.min(self.store.n_items() - 1),
+                gtk::ListScrollFlags::FOCUS,
+            );
+        }
         if animate {
             self.panel
                 .set_transition_type(gtk::StackTransitionType::Crossfade);
             if self.panel.visible_child_name().as_deref() == Some("files") {
-                self.start_file_motion(Scene::Refresh { origins, added }, previous_picture);
+                self.start_file_motion(Scene::Refresh { origins, before }, previous_picture);
             } else if let Some(picture) = previous_picture {
                 self.hero_layer.remove(&picture);
             }
         }
+    }
+
+    fn focus_after_removal(
+        &self,
+        visible: &HashMap<String, VisibleCell>,
+        entries: &[crate::files::Entry],
+    ) -> Option<(Option<gtk::Widget>, u32)> {
+        let focus = RootExt::focus(&self.window.upgrade()?)?;
+        let (uri, focused) = visible.iter().find(|(_, cell)| {
+            cell.row
+                .parent()
+                .is_some_and(|row| row == focus || focus.is_ancestor(&row))
+        })?;
+        let remaining: HashSet<_> = entries.iter().map(crate::files::Entry::uri).collect();
+        if remaining.contains(uri.as_str()) {
+            return None;
+        }
+        let neighbor = visible
+            .iter()
+            .filter(|(uri, _)| remaining.contains(uri.as_str()))
+            .min_by_key(|(_, cell)| {
+                (
+                    cell.position.abs_diff(focused.position),
+                    cell.position < focused.position,
+                )
+            })
+            .and_then(|(_, cell)| cell.row.parent());
+        let position = if neighbor.is_none() {
+            // If the whole viewport was deleted, focus the next surviving row,
+            // or the last one when the deleted range was at the end.
+            (0..focused.position)
+                .filter(|&index| {
+                    self.store
+                        .entry(index)
+                        .is_some_and(|entry| remaining.contains(&entry.uri()))
+                })
+                .count() as u32
+        } else {
+            focused.position
+        };
+        Some((neighbor, position))
     }
 
     pub(super) fn restore_file_selection(&self, selected: &HashSet<glib::GString>) {
@@ -658,22 +758,27 @@ impl Window {
         };
         self.stop_file_motion();
         self.activate_file_view(name);
-        if let Some(position) = anchor
-            && let Some(view) = self
-                .file_views
-                .visible_child()
-                .and_downcast::<gtk::ScrolledWindow>()
-                .and_then(|w| w.child())
-        {
-            let flags = gtk::ListScrollFlags::empty();
-            if let Some(grid) = view.downcast_ref::<gtk::GridView>() {
-                grid.scroll_to(position, flags, None);
-            } else if let Some(list) = view.downcast_ref::<gtk::ListView>() {
-                list.scroll_to(position, flags, None);
-            }
+        if let Some(position) = anchor {
+            self.scroll_file_view(position, gtk::ListScrollFlags::empty());
         }
         if !origins.is_empty() {
             self.start_file_motion(Scene::Switch(origins), previous);
+        }
+    }
+
+    fn scroll_file_view(&self, position: u32, flags: gtk::ListScrollFlags) {
+        let Some(view) = self
+            .file_views
+            .visible_child()
+            .and_downcast::<gtk::ScrolledWindow>()
+            .and_then(|scroller| scroller.child())
+        else {
+            return;
+        };
+        if let Some(grid) = view.downcast_ref::<gtk::GridView>() {
+            grid.scroll_to(position, flags, None);
+        } else if let Some(list) = view.downcast_ref::<gtk::ListView>() {
+            list.scroll_to(position, flags, None);
         }
     }
 
@@ -702,16 +807,24 @@ impl Window {
     }
 
     fn freeze_viewport(&self) -> Option<gtk::Picture> {
-        let (_, rect) = self.file_viewport()?;
+        let (viewport, rect) = self.file_viewport()?;
         let snapshot = gtk::Snapshot::new();
-        snapshot.push_clip(&graphene::Rect::new(0.0, 0.0, rect.width(), rect.height()));
-        snapshot.translate(&graphene::Point::new(-rect.x(), -rect.y()));
-        gtk::WidgetPaintable::new(Some(&self.body)).snapshot(
-            &snapshot,
-            f64::from(self.body.width()),
-            f64::from(self.body.height()),
-        );
-        snapshot.pop();
+        if self.view_motion.borrow().is_some() {
+            snapshot.push_clip(&graphene::Rect::new(0.0, 0.0, rect.width(), rect.height()));
+            snapshot.translate(&graphene::Point::new(-rect.x(), -rect.y()));
+            gtk::WidgetPaintable::new(Some(&self.body)).snapshot(
+                &snapshot,
+                f64::from(self.body.width()),
+                f64::from(self.body.height()),
+            );
+            snapshot.pop();
+        } else {
+            gtk::WidgetPaintable::new(Some(&viewport)).snapshot(
+                &snapshot,
+                f64::from(rect.width()),
+                f64::from(rect.height()),
+            );
+        }
         let picture = gtk::Picture::for_paintable(
             &snapshot.to_paintable(Some(&graphene::Size::new(rect.width(), rect.height())))?,
         );

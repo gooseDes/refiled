@@ -147,6 +147,7 @@ impl Presence {
 pub struct BoundIcon {
     pub image: glib::WeakRef<gtk::Image>,
     pub item: glib::WeakRef<gtk::ListItem>,
+    pub preview: Option<gtk::gdk_pixbuf::Pixbuf>,
 }
 
 pub type IconMap = RefCell<std::collections::HashMap<String, BoundIcon>>;

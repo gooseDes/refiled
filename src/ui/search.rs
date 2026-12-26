@@ -6,10 +6,12 @@ use crate::{
     files::{self, Entry},
     storage::Point,
 };
+use futures_util::{StreamExt, stream};
 use gettextrs::gettext as tr;
 use gtk::{gio, glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
+    collections::HashSet,
     time::Duration,
 };
 
@@ -119,6 +121,20 @@ impl Search {
 
 impl Window {
     pub(super) fn setup_search(&self) {
+        if let Some(factory) = self
+            .search
+            .view
+            .factory()
+            .and_downcast::<gtk::SignalListItemFactory>()
+        {
+            let weak = self.weak.clone();
+            factory.connect_setup(move |_, object| {
+                let item = object.downcast_ref::<gtk::ListItem>().unwrap();
+                if let Some(row) = item.child() {
+                    Window::file_row_menu(&row, item, weak.clone());
+                }
+            });
+        }
         let results = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         header.append(&self.search.spinner);
@@ -227,32 +243,123 @@ impl Window {
                 state.search.timer.take();
                 let show_hidden = state.show_hidden.get();
                 let archive = (!global).then(|| state.archive_for(&folder)).flatten();
+                let indexed = global && state.data.borrow().search_index;
+                if indexed {
+                    state.refresh_name_index();
+                }
+                let snapshot = indexed
+                    .then(|| state.session.name_index.snapshot())
+                    .flatten();
+                let mounts = if snapshot.is_some() {
+                    state.index_mounts()
+                } else {
+                    Vec::new()
+                };
+                let dirty = if snapshot.is_some() {
+                    state.session.name_index.dirty_paths()
+                } else {
+                    Vec::new()
+                };
+                let kde_mounts = if global {
+                    state.kde_mounts.borrow().clone()
+                } else {
+                    Vec::new()
+                };
+                if snapshot.is_some() {
+                    state
+                        .search
+                        .status
+                        .set_label(&tr("Searching indexed names…"));
+                }
                 let weak = state.weak.clone();
                 state
                     .search
                     .worker
                     .replace(Some(glib::spawn_future_local(async move {
                         let output = weak.clone();
-                        let publish = move |batch: Vec<Entry>| {
+                        let mut seen = HashSet::new();
+                        let mut publish = move |batch: Vec<Entry>| {
                             if let Some(state) = output.upgrade() {
-                                let items: Vec<_> =
-                                    batch.into_iter().map(glib::BoxedAnyObject::new).collect();
-                                state.search.results.splice(
-                                    state.search.results.n_items(),
-                                    0,
-                                    &items,
-                                );
+                                let items: Vec<_> = batch
+                                    .into_iter()
+                                    .filter(|entry| seen.insert(entry.uri()))
+                                    .map(glib::BoxedAnyObject::new)
+                                    .collect();
+                                if !items.is_empty() {
+                                    state.search.results.splice(
+                                        state.search.results.n_items(),
+                                        0,
+                                        &items,
+                                    );
+                                }
                             }
                         };
                         if let Some(archive) = archive {
                             archive.search(&folder, &query, show_hidden, publish).await;
-                        } else {
-                            let roots = if global {
-                                files::global_search_roots()
+                        } else if global {
+                            let roots = if let Some(index) = snapshot {
+                                let name = query.clone();
+                                match gio::spawn_blocking(move || {
+                                    let deferred = crate::search_index::deferred_paths(mounts);
+                                    index.matches(&name, show_hidden, deferred)
+                                })
+                                .await
+                                {
+                                    Ok((matches, deferred)) => {
+                                        let mut indexed = stream::iter(matches)
+                                            .map(|file| async move {
+                                                let info = file
+                                                    .query_info_future(
+                                                        files::ATTRIBUTES,
+                                                        gio::FileQueryInfoFlags::NONE,
+                                                        glib::Priority::LOW,
+                                                    )
+                                                    .await
+                                                    .ok()?;
+                                                (show_hidden || !info.is_hidden())
+                                                    .then_some(Entry { file, info })
+                                            })
+                                            .buffered(16)
+                                            .filter_map(std::future::ready)
+                                            .chunks(32);
+                                        while let Some(batch) = indexed.next().await {
+                                            publish(batch);
+                                        }
+                                        crate::search_index::coalesce_paths(
+                                            deferred.into_iter().chain(dirty).collect(),
+                                        )
+                                        .into_iter()
+                                        .filter(|path| {
+                                            show_hidden
+                                                || !path.components().any(|part| {
+                                                    part.as_os_str()
+                                                        .as_encoded_bytes()
+                                                        .starts_with(b".")
+                                                })
+                                        })
+                                        .map(gio::File::for_path)
+                                        .collect()
+                                    }
+                                    Err(_) => files::global_search_roots(),
+                                }
                             } else {
-                                vec![folder]
+                                files::global_search_roots()
                             };
-                            files::search(roots, query, show_hidden, global, publish).await;
+                            if !roots.is_empty() {
+                                files::search(
+                                    roots,
+                                    query.clone(),
+                                    show_hidden,
+                                    true,
+                                    &mut publish,
+                                )
+                                .await;
+                            }
+                            if !kde_mounts.is_empty() {
+                                files::search(kde_mounts, query, show_hidden, false, publish).await;
+                            }
+                        } else {
+                            files::search(vec![folder], query, show_hidden, false, publish).await;
                         }
                         if let Some(state) = weak.upgrade() {
                             state.search.worker.take();

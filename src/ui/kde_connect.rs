@@ -1,3 +1,4 @@
+use super::context::{PlaceAction, PlaceTarget};
 use super::{Window, views::place};
 use adw::prelude::*;
 use gettextrs::gettext as tr;
@@ -283,16 +284,11 @@ impl Window {
             } else {
                 tr("This device does not offer file browsing")
             }));
+            self.setup_place_menu(&button, PlaceTarget::Device(device.clone()));
             let weak = self.weak.clone();
             button.connect_clicked(move |_| {
                 if let Some(state) = weak.upgrade() {
-                    if device.browse {
-                        state.browse_kde_device(device.clone());
-                    } else {
-                        state.toast(&tr(
-                            "Enable filesystem browsing on this device in KDE Connect.",
-                        ));
-                    }
+                    state.open_kde_device(device.clone(), PlaceAction::Open);
                 }
             });
             section.append(&button);
@@ -327,7 +323,24 @@ impl Window {
         });
     }
 
-    fn browse_kde_device(&self, device: Device) {
+    pub(super) fn open_kde_device(&self, device: Device, action: PlaceAction) {
+        if matches!(action, PlaceAction::Properties) {
+            self.show_place_info(
+                &device.name,
+                &if device.browse {
+                    tr("KDE Connect device with filesystem browsing enabled.")
+                } else {
+                    tr("KDE Connect device with filesystem browsing disabled.")
+                },
+            );
+            return;
+        }
+        if !device.browse {
+            self.toast(&tr(
+                "Enable filesystem browsing on this device in KDE Connect.",
+            ));
+            return;
+        }
         if self.kde_connect.mounting.borrow().is_some() {
             return;
         }
@@ -341,7 +354,9 @@ impl Window {
                 let Some(state) = weak.upgrade() else { return };
                 state.kde_connect.mounting.take();
                 state.kde_connect.connecting.set_visible(false);
-                if state.data.borrow().kde_connect && state.current().equal(&from) {
+                if state.data.borrow().kde_connect
+                    && (matches!(action, PlaceAction::NewWindow) || state.current().equal(&from))
+                {
                     match result {
                         Ok((root, folders)) => {
                             let mut mounts = state.kde_mounts.borrow_mut();
@@ -349,7 +364,7 @@ impl Window {
                                 mounts.push(root);
                             }
                             drop(mounts);
-                            state.choose_kde_folder(&device.name, folders);
+                            state.choose_kde_folder(&device.name, folders, action);
                         }
                         Err(error) => state.kde_error(&tr("Could not browse the device"), &error),
                     }
@@ -357,9 +372,14 @@ impl Window {
             })));
     }
 
-    fn choose_kde_folder(&self, name: &str, folders: Vec<(String, gio::File)>) {
+    fn choose_kde_folder(
+        &self,
+        name: &str,
+        folders: Vec<(String, gio::File)>,
+        action: PlaceAction,
+    ) {
         if let [(_, folder)] = folders.as_slice() {
-            self.navigate(folder.clone());
+            self.perform_place_action(folder.clone(), action);
             return;
         }
         let Some(window) = self.window.upgrade() else {
@@ -386,7 +406,7 @@ impl Window {
                 if let Some(state) = weak.upgrade()
                     && state.data.borrow().kde_connect
                 {
-                    state.navigate(folder.clone());
+                    state.perform_place_action(folder.clone(), action);
                 }
             });
             choices.append(&button);

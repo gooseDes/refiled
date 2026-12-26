@@ -19,6 +19,9 @@ enum Command {
     Terminal,
     Properties(gio::File),
     Open(Entry),
+    OpenInNewWindow(Entry),
+    Place(PlaceTarget, PlaceAction),
+    RemoveBookmark(gio::File),
     OpenWith(gio::File),
     Clipboard(Vec<gio::File>, bool),
     Trash(Vec<gio::File>),
@@ -46,6 +49,15 @@ impl Command {
             Self::Terminal => state.open_terminal(),
             Self::Properties(file) => state.show_properties(file.clone()),
             Self::Open(entry) => state.open_entry(entry),
+            Self::OpenInNewWindow(entry) => state.open_entry_in_new_window(entry),
+            Self::Place(target, action) => match target {
+                PlaceTarget::Location { file, .. } => {
+                    state.perform_place_action(file.clone(), *action)
+                }
+                PlaceTarget::Volume(volume) => state.open_volume(volume.clone(), *action),
+                PlaceTarget::Device(device) => state.open_kde_device(device.clone(), *action),
+            },
+            Self::RemoveBookmark(file) => state.modify_bookmark(file.clone(), true),
             Self::OpenWith(file) => state.launch_file(file, true),
             Self::Clipboard(files, cut) => state.put_on_clipboard(files.clone(), *cut),
             Self::Trash(files) => state.enqueue(Job::Trash(files.clone())),
@@ -64,23 +76,93 @@ impl Command {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum PlaceAction {
+    Open,
+    NewWindow,
+    Properties,
+}
+
+#[derive(Clone)]
+pub(super) enum PlaceTarget {
+    Location { file: gio::File, bookmarked: bool },
+    Volume(gio::Volume),
+    Device(Device),
+}
+
 impl Window {
-    pub(super) fn setup_trash_menu(&self, button: &gtk::Button) {
+    pub(super) fn perform_place_action(&self, file: gio::File, action: PlaceAction) {
+        match action {
+            PlaceAction::Open => self.navigate(file),
+            PlaceAction::NewWindow => self.open_in_new_window(file),
+            PlaceAction::Properties => self.show_properties(file),
+        }
+    }
+
+    pub(super) fn setup_location_menu(
+        &self,
+        widget: &impl IsA<gtk::Widget>,
+        file: gio::File,
+        bookmarked: bool,
+    ) {
+        self.setup_place_menu(widget, PlaceTarget::Location { file, bookmarked });
+    }
+
+    pub(super) fn setup_place_menu(&self, widget: &impl IsA<gtk::Widget>, target: PlaceTarget) {
         let click = gtk::GestureClick::new();
         click.set_button(3);
         let weak = self.weak.clone();
         click.connect_pressed(move |gesture, _, x, y| {
             if let (Some(state), Some(widget)) = (weak.upgrade(), gesture.widget()) {
                 gesture.set_state(gtk::EventSequenceState::Claimed);
-                state.show_commands(
-                    &widget,
-                    x,
-                    y,
-                    vec![vec![(tr("Empty Trash…"), Command::EmptyTrash)]],
-                );
+                let mut sections = vec![vec![
+                    (
+                        tr("Open"),
+                        Command::Place(target.clone(), PlaceAction::Open),
+                    ),
+                    (
+                        tr("Open in New Window"),
+                        Command::Place(target.clone(), PlaceAction::NewWindow),
+                    ),
+                    (
+                        tr("Properties"),
+                        Command::Place(target.clone(), PlaceAction::Properties),
+                    ),
+                ]];
+                if let PlaceTarget::Location { file, bookmarked } = &target {
+                    if file.has_uri_scheme("trash") {
+                        sections.push(vec![(tr("Empty Trash…"), Command::EmptyTrash)]);
+                    } else if *bookmarked {
+                        sections.push(vec![(
+                            tr("Remove Bookmark"),
+                            Command::RemoveBookmark(file.clone()),
+                        )]);
+                    }
+                }
+                state.show_commands(&widget, x, y, sections);
             }
         });
-        button.add_controller(click);
+        widget.add_controller(click);
+    }
+
+    pub(super) fn file_row_menu(
+        row: &impl IsA<gtk::Widget>,
+        item: &gtk::ListItem,
+        state: std::rc::Weak<Window>,
+    ) {
+        let item = item.downgrade();
+        let click = gtk::GestureClick::new();
+        click.set_button(3);
+        click.connect_pressed(move |click, _, x, y| {
+            if let (Some(state), Some(item), Some(widget)) =
+                (state.upgrade(), item.upgrade(), click.widget())
+                && let Some(entry) = item.item().and_downcast::<glib::BoxedAnyObject>()
+            {
+                click.set_state(gtk::EventSequenceState::Claimed);
+                state.file_menu(&widget, &entry.borrow::<Entry>(), x, y, false);
+            }
+        });
+        row.add_controller(click);
     }
 
     pub(super) fn setup_empty_menu(&self) {
@@ -119,11 +201,18 @@ impl Window {
     ) {
         let file = entry.file.clone();
         let archived = self.archive_contains(&file);
+        let trashed = file.has_uri_scheme("trash");
         let mut sections = Vec::new();
-        if self.in_trash() {
+        if trashed {
             sections.push(vec![(tr("Restore"), Command::Restore(entry.clone()))]);
         } else {
             let mut open = vec![(tr("Open"), Command::Open(entry.clone()))];
+            if entry.is_folder() || archive::supported(entry) {
+                open.push((
+                    tr("Open in New Window"),
+                    Command::OpenInNewWindow(entry.clone()),
+                ));
+            }
             if !entry.is_folder() {
                 open.push((tr("Open With…"), Command::OpenWith(file.clone())));
             }
@@ -189,7 +278,7 @@ impl Window {
             sections.push(actions);
         }
         let mut last = vec![(tr("Properties"), Command::Properties(file.clone()))];
-        if !self.in_trash() && !archived {
+        if !trashed && !archived {
             last.push((
                 tr("Move to Trash"),
                 Command::Trash(self.context_files(entry, canvas)),
@@ -228,7 +317,19 @@ impl Window {
                 sections.push(actions);
             }
         }
-        sections.push(vec![(tr("Properties"), Command::Properties(folder))]);
+        sections.push(vec![
+            (
+                tr("Open in New Window"),
+                Command::Place(
+                    PlaceTarget::Location {
+                        file: folder.clone(),
+                        bookmarked: false,
+                    },
+                    PlaceAction::NewWindow,
+                ),
+            ),
+            (tr("Properties"), Command::Properties(folder)),
+        ]);
         self.show_commands(widget, x, y, sections);
     }
 

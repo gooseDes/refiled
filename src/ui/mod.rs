@@ -1,22 +1,30 @@
 mod archive;
+mod back_swipe;
 mod bubble;
 mod canvas;
 mod clipboard;
 mod context;
 mod conversion;
 mod copy_files;
+mod dialog_backdrop;
 mod file_model;
+mod folder_cache;
 mod folder_watch;
 mod hero;
+mod icon_zoom;
+mod indexing;
 mod kde_connect;
+mod material;
 mod motion;
 mod name_dialog;
 mod notes;
 mod operations;
 mod path_entry;
 mod places;
+mod preferences;
 mod preview;
 mod properties;
+mod rounded_icons;
 mod scroll;
 mod search;
 mod shortcuts;
@@ -48,11 +56,16 @@ struct History {
 #[derive(Default)]
 pub struct Session {
     data: OnceCell<Rc<RefCell<Data>>>,
+    material_style: OnceCell<Rc<material::MaterialStyle>>,
+    rounded_icons: RefCell<Option<rounded_icons::RoundedIcons>>,
+    folders: RefCell<folder_cache::FolderCache>,
+    name_index: Rc<indexing::NameIndex>,
     archives: Rc<RefCell<Vec<Rc<archive::Archive>>>>,
     kde_mounts: Rc<RefCell<Vec<gio::File>>>,
 }
 
 pub struct Window {
+    session: Rc<Session>,
     window: glib::WeakRef<adw::ApplicationWindow>,
     weak: Weak<Self>,
     history: RefCell<History>,
@@ -84,10 +97,13 @@ pub struct Window {
     view_button: gtk::Button,
     sort_button: gtk::MenuButton,
     toasts: adw::ToastOverlay,
+    dialog_backdrop: dialog_backdrop::DialogBackdrop,
+    native_modals: Cell<usize>,
     show_hidden: Cell<bool>,
     canvas: Canvas,
     canvas_button: gtk::Button,
     body: gtk::Overlay,
+    back_swipe: back_swipe::BackSwipe,
     panes: gtk::Paned,
     pane_width: Cell<i32>,
     pane_motion: RefCell<Option<adw::SpringAnimation>>,
@@ -133,7 +149,7 @@ pub fn icon_button(icon: &str, tooltip: &str) -> gtk::Button {
 }
 
 impl Window {
-    pub fn open_at(app: &adw::Application, session: &Session, folder: gio::File) -> Rc<Self> {
+    pub fn open_at(app: &adw::Application, session: &Rc<Session>, folder: gio::File) -> Rc<Self> {
         let mut load_error = None;
         let data = session.data.get_or_init(|| {
             let css = gtk::CssProvider::new();
@@ -155,7 +171,11 @@ impl Window {
             .icon_name(crate::APP_ID)
             .default_width(1140)
             .default_height(740)
+            .css_classes(["refiled-window"])
             .build();
+        session
+            .material_style
+            .get_or_init(|| material::MaterialStyle::new(data));
         let sidebar = gtk::Box::new(gtk::Orientation::Vertical, 4);
         sidebar.add_css_class("navigation-sidebar");
         sidebar.set_width_request(202);
@@ -179,6 +199,7 @@ impl Window {
             .tooltip_text(tr("Main menu"))
             .build();
         sidebar_header.pack_end(&menu);
+        sidebar_header.add_css_class("sidebar-toolbar");
         sidebar_shell.append(&sidebar_header);
         let places = scroll::scroller(&sidebar, data);
         places.set_hexpand(false);
@@ -187,6 +208,7 @@ impl Window {
         let back = icon_button("go-previous-symbolic", &tr("Back"));
         let forward = icon_button("go-next-symbolic", &tr("Forward"));
         let nav = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        nav.add_css_class("navigation-buttons");
         back.add_css_class("flat");
         forward.add_css_class("flat");
         nav.append(&back);
@@ -208,6 +230,7 @@ impl Window {
         let controls = gtk::WindowControls::new(gtk::PackType::End);
         controls.set_decoration_layout(Some(":minimize,close"));
         let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 7);
+        toolbar.add_css_class("file-toolbar");
         toolbar.set_hexpand(true);
         toolbar.append(&nav);
         let path_editor = path_entry::PathEditor::new(&breadcrumb, data);
@@ -265,6 +288,7 @@ impl Window {
         panes.set_position(640);
         panes.set_start_child(Some(&canvas.root));
         let file_pane = gtk::Overlay::new();
+        file_pane.add_css_class("file-pane");
         file_pane.set_child(Some(&panel));
         let folder_loading = loading_indicator(&tr("Loading files…"));
         folder_loading.set_halign(gtk::Align::End);
@@ -320,6 +344,7 @@ impl Window {
         let typeahead = typeahead::Typeahead::attach(&body);
         let hero_layer = motion::layer(&body);
         let flight_surface = view_motion::FlightSurface::attach(&body);
+        let back_swipe = back_swipe::BackSwipe::attach(&body);
         content.append(&body);
         let layout = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         layout.append(&sidebar_shell);
@@ -327,10 +352,12 @@ impl Window {
         layout.append(&content);
         let toasts = adw::ToastOverlay::new();
         toasts.set_child(Some(&layout));
-        window.set_content(Some(&toasts));
+        let dialog_backdrop = dialog_backdrop::DialogBackdrop::new(&toasts);
+        window.set_content(Some(&dialog_backdrop));
 
         let store = file_model::FileModel::new();
         let state = Rc::new_cyclic(|weak| Self {
+            session: session.clone(),
             window: window.downgrade(),
             weak: weak.clone(),
             history: RefCell::new(History {
@@ -365,10 +392,13 @@ impl Window {
             view_button,
             sort_button,
             toasts,
+            dialog_backdrop,
+            native_modals: Cell::new(0),
             show_hidden: Cell::new(data.borrow().show_hidden),
             canvas,
             canvas_button,
             body,
+            back_swipe,
             panes,
             pane_width: Cell::new(640),
             pane_motion: RefCell::new(None),
@@ -466,6 +496,9 @@ impl Window {
         window.add_action(&select);
         state.setup_path_editor();
         state.setup_file_clipboard();
+        state.setup_dialog_backdrop(&window);
+        state.setup_icon_zoom(&window);
+        state.setup_back_swipe(&window);
         state.setup_shortcuts();
         state.setup_typeahead(&window);
         state.setup_empty_menu();
@@ -612,12 +645,12 @@ impl Window {
     }
 
     fn add_place(&self, label: &str, icon: &str, file: gio::File) {
-        let trash = file.has_uri_scheme("trash");
-        let button = self.place_button(label, icon, file);
-        if trash {
-            self.setup_trash_menu(&button);
-        }
-        self.sidebar.append(&button);
+        self.sidebar.append(&self.place_button(
+            label,
+            &gio::ThemedIcon::new(icon).upcast(),
+            file,
+            false,
+        ));
     }
 
     fn current(&self) -> gio::File {
@@ -627,6 +660,17 @@ impl Window {
 
     fn navigate(&self, file: gio::File) {
         self.navigate_to(file, None);
+    }
+
+    fn open_in_new_window(&self, folder: gio::File) {
+        if let Some(app) = self
+            .window
+            .upgrade()
+            .and_then(|window| window.application())
+            .and_downcast::<adw::Application>()
+        {
+            Self::open_at(&app, &self.session, folder);
+        }
     }
 
     fn navigate_to(&self, file: gio::File, origin: Option<Point>) {
@@ -665,6 +709,7 @@ impl Window {
     }
 
     fn open_location(&self) {
+        self.back_swipe.cancel();
         self.row_updates.cancel();
         if let Some(scrolls) = self.file_scroll.get() {
             for scroll in scrolls {
@@ -705,23 +750,45 @@ impl Window {
         self.monitor.take();
         if !archived && !self.uses_remote_storage(&folder) {
             let weak = self.weak.clone();
-            self.monitor
-                .replace(folder_watch::FolderWatch::start(folder, move |event| {
+            self.monitor.replace(folder_watch::FolderWatch::start(
+                folder.clone(),
+                move |event| {
                     if let Some(state) = weak.upgrade() {
                         state.on_folder_watch(event);
                     }
-                }));
+                },
+            ));
         }
-        self.entries.borrow_mut().clear();
-        self.canvas
-            .bind(&self.layout.borrow(), &[], self.show_hidden.get());
-        self.store.replace(Vec::new());
-        self.load(true);
+        let cached = if archived || self.in_trash() {
+            None
+        } else {
+            self.session
+                .folders
+                .borrow_mut()
+                .get(folder.uri().as_str(), self.folder_sort())
+        };
+        if let Some(entries) = cached {
+            self.entries.replace(entries);
+            self.show_loaded_files(self.folder_origin.take());
+            self.load(false);
+        } else {
+            self.entries.borrow_mut().clear();
+            self.canvas
+                .bind(&self.layout.borrow(), &[], self.show_hidden.get());
+            self.store.replace(Vec::new());
+            self.load(true);
+        }
     }
 
     fn on_folder_watch(&self, event: folder_watch::Event) {
         use folder_watch::Event;
 
+        if matches!(event, Event::Changed(..))
+            && self.data.borrow().search_index
+            && let Some(path) = self.current().path()
+        {
+            self.session.name_index.folder_changed(path);
+        }
         match event {
             Event::Ready if self.entries.borrow().is_empty() && self.loader.borrow().is_some() => {
                 return;
@@ -796,6 +863,7 @@ impl Window {
                 part.add_css_class("path-current");
                 part.add_css_class("heading");
                 part.set_tooltip_text(Some(&tooltip));
+                self.setup_location_menu(&part, file.clone(), false);
                 self.breadcrumb.append(&part);
             } else {
                 let button = gtk::Button::builder()
@@ -805,6 +873,7 @@ impl Window {
                     .tooltip_text(tooltip)
                     .css_classes(["flat", "path-parent"])
                     .build();
+                self.setup_location_menu(&button, file.clone(), false);
                 self.breadcrumb.append(&button);
             }
         }
@@ -817,6 +886,7 @@ impl Window {
             .build();
         self.breadcrumb.append(&spacer);
         let menu = gio::Menu::new();
+        menu.append(Some(&tr("Open in New Window")), Some("win.new-window"));
         for file in &path[..current] {
             let item = gio::MenuItem::new(Some(&location_name(file, &home)), None);
             item.set_action_and_target_value(
@@ -831,7 +901,6 @@ impl Window {
             .menu_model(&menu)
             .css_classes(["flat", "path-menu"])
             .build();
-        other.set_sensitive(current > 0);
         self.breadcrumb.append(&other);
     }
 
@@ -868,6 +937,7 @@ impl Window {
         let folder = self.current();
         let remote = self.uses_remote_storage(&folder);
         let archive = self.archive_for(&folder);
+        let cacheable = archive.is_none() && !self.in_trash();
         let weak = self.weak.clone();
         self.loader
             .replace(Some(glib::spawn_future_local(async move {
@@ -899,10 +969,10 @@ impl Window {
                             {
                                 entries = sorted;
                             }
-                            result => break result,
+                            result => break result.map(|entries| (entries, order)),
                         }
                     },
-                    error => error,
+                    Err(error) => Err(error),
                 };
                 if let Some(state) = weak.upgrade() {
                     state.loader.take();
@@ -912,7 +982,14 @@ impl Window {
                         return;
                     }
                     match result {
-                        Ok(entries) => {
+                        Ok((entries, order)) => {
+                            if cacheable {
+                                state.session.folders.borrow_mut().put(
+                                    folder.uri().to_string(),
+                                    order,
+                                    &entries,
+                                );
+                            }
                             let mut layout = state.layout.borrow_mut();
                             if !layout.positions.is_empty() {
                                 let valid: std::collections::HashSet<_> =
@@ -953,6 +1030,13 @@ impl Window {
                             }
                         }
                         Err(error) => {
+                            if cacheable {
+                                state
+                                    .session
+                                    .folders
+                                    .borrow_mut()
+                                    .remove(folder.uri().as_str());
+                            }
                             if loading {
                                 state.folder_origin.take();
                             }
@@ -1006,6 +1090,24 @@ impl Window {
         self.canvas.draw(&layout, &self.weak);
         let items = self.file_model_items(&entries, &layout);
         let empty = items.is_empty();
+        self.update_file_model(items);
+        if self.search.scope.get().is_none() {
+            self.panel.set_visible_child_name(if empty {
+                if layout.open && !layout.positions.is_empty() {
+                    "placed"
+                } else {
+                    "empty"
+                }
+            } else {
+                "files"
+            });
+        }
+    }
+
+    fn update_file_model(&self, items: Vec<Entry>) {
+        if self.store.remove_missing(&items) {
+            return;
+        }
         if items.len() > 4096 && self.store.n_items() > 4096 {
             // Keep GTK's viewport and existing row widgets when reordering a large model.
             self.selection.unselect_all();
@@ -1024,17 +1126,6 @@ impl Window {
             }
         } else {
             self.store.replace(items);
-        }
-        if self.search.scope.get().is_none() {
-            self.panel.set_visible_child_name(if empty {
-                if layout.open && !layout.positions.is_empty() {
-                    "placed"
-                } else {
-                    "empty"
-                }
-            } else {
-                "files"
-            });
         }
     }
 
@@ -1102,10 +1193,18 @@ impl Window {
     fn open_entry(&self, entry: &Entry) {
         if entry.is_folder() {
             self.navigate(entry.file.clone());
-        } else if archive::supported(entry) && !self.in_trash() {
-            self.open_archive(entry.file.clone());
+        } else if archive::supported(entry) && !entry.file.has_uri_scheme("trash") {
+            self.open_archive(entry.file.clone(), false);
         } else {
             self.launch_file(&entry.file, false);
+        }
+    }
+
+    fn open_entry_in_new_window(&self, entry: &Entry) {
+        if entry.is_folder() {
+            self.open_in_new_window(entry.file.clone());
+        } else if archive::supported(entry) && !entry.file.has_uri_scheme("trash") {
+            self.open_archive(entry.file.clone(), true);
         }
     }
 
@@ -1145,8 +1244,10 @@ impl Window {
         }
         let launcher = gtk::FileLauncher::new(Some(file));
         launcher.set_always_ask(true);
+        let blur = self.native_modal();
         let weak = self.weak.clone();
         launcher.launch(Some(&window), gio::Cancellable::NONE, move |result| {
+            drop(blur);
             if let (Err(error), Some(state)) = (result, weak.upgrade())
                 && !error.matches(gtk::DialogError::Dismissed)
             {

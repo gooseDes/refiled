@@ -37,7 +37,7 @@ pub(super) async fn load(entry: &Entry, canvas: bool) -> Option<pixbuf::Pixbuf> 
     if entry.info.file_type() != gio::FileType::Regular {
         return None;
     }
-    let size = if canvas { PREVIEW_SIZE } else { 64 };
+    let size = PREVIEW_SIZE;
     if let Some(file) = cached(&entry.file).await
         && let Some(preview) = decode_file(file, size).await
     {

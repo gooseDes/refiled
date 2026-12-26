@@ -1,0 +1,20 @@
+:root {
+  --accent-bg-color: @m3_primary;
+  --accent-fg-color: @m3_on_primary;
+  --accent-color: @m3_primary;
+  --window-bg-color: @m3_surface;
+  --window-fg-color: @m3_on_surface;
+  --view-bg-color: @m3_surface_lowest;
+  --view-fg-color: @m3_on_surface;
+  --sidebar-bg-color: @m3_surface;
+  --sidebar-fg-color: @m3_on_surface;
+  --headerbar-bg-color: @m3_surface;
+  --headerbar-backdrop-color: @m3_surface;
+  --headerbar-fg-color: @m3_on_surface;
+  --card-bg-color: @m3_surface_high;
+  --card-fg-color: @m3_on_surface;
+  --dialog-bg-color: @m3_surface_container;
+  --dialog-fg-color: @m3_on_surface;
+  --popover-bg-color: @m3_surface_high;
+  --popover-fg-color: @m3_on_surface;
+}

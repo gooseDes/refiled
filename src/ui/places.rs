@@ -1,9 +1,11 @@
 use super::{
-    Window, icon_button,
+    Window,
+    context::{PlaceAction, PlaceTarget},
+    icon_button,
     operations::{Change, Job},
-    views::place,
+    views::place_with_icon,
 };
-use crate::files::{Entry, Move};
+use crate::files::{self, Entry, Move};
 use adw::prelude::*;
 use gettextrs::gettext as tr;
 use gtk::{gdk, gio, glib};
@@ -56,8 +58,16 @@ fn clear(container: &gtk::Box) {
 }
 
 impl Window {
-    pub(super) fn place_button(&self, label: &str, icon: &str, folder: gio::File) -> gtk::Button {
-        let button = place(label, icon);
+    pub(super) fn place_button(
+        &self,
+        label: &str,
+        icon: &gio::Icon,
+        folder: gio::File,
+        bookmarked: bool,
+    ) -> gtk::Button {
+        let themed = files::special_folder_icon(&folder, true);
+        let button = place_with_icon(label, themed.as_ref().unwrap_or(icon));
+        self.setup_location_menu(&button, folder.clone(), bookmarked);
         let weak = self.weak.clone();
         let location = folder.clone();
         button.connect_clicked(move |_| {
@@ -151,57 +161,56 @@ impl Window {
         self.update_devices();
 
         let menu = gio::Menu::new();
+        menu.append(Some(&tr("New Window")), Some("win.new-window"));
         menu.append(Some(&tr("Undo Move")), Some("win.undo"));
         menu.append(Some(&tr("Show Hidden Files")), Some("win.hidden"));
-        let appearance = gio::Menu::new();
-        for (mode, label) in [
-            ("system", tr("System")),
-            ("light", tr("Light")),
-            ("dark", tr("Dark")),
-        ] {
-            let item = gio::MenuItem::new(Some(&label), None);
-            item.set_action_and_target_value(Some("win.appearance"), Some(&mode.to_variant()));
-            appearance.append_item(&item);
-        }
-        menu.append_submenu(Some(&tr("Appearance")), &appearance);
+        menu.append(Some(&tr("Bookmark Current Folder")), Some("win.bookmark"));
         let settings = gio::Menu::new();
-        settings.append(Some(&tr("Smooth Scrolling")), Some("win.smooth-scroll"));
-        settings.append(Some(&tr("KDE Connect")), Some("win.kde-connect"));
-        menu.append_submenu(Some(&tr("Settings")), &settings);
-        let bookmarks = gio::Menu::new();
-        bookmarks.append(Some(&tr("Bookmark Current Folder")), Some("win.bookmark"));
-        bookmarks.append(Some(&tr("Remove Current Bookmark")), Some("win.unbookmark"));
-        menu.append_section(None, &bookmarks);
-        let trash = gio::Menu::new();
-        trash.append(Some(&tr("Empty Trash…")), Some("win.empty-trash"));
-        menu.append_section(None, &trash);
+        settings.append(Some(&tr("Settings…")), Some("win.preferences"));
+        menu.append_section(None, &settings);
         self.menu.set_menu_model(Some(&menu));
 
         let Some(window) = self.window.upgrade() else {
             return;
         };
+        let new_window = gio::SimpleAction::new("new-window", None);
+        let weak = self.weak.clone();
+        new_window.connect_activate(move |_, _| {
+            if let Some(state) = weak.upgrade() {
+                state.open_in_new_window(state.current());
+            }
+        });
+        window.add_action(&new_window);
         let hidden =
             gio::SimpleAction::new_stateful("hidden", None, &self.show_hidden.get().to_variant());
         let weak = self.weak.clone();
-        hidden.connect_activate(move |action, _| {
-            if let Some(state) = weak.upgrade() {
-                let enabled = !state.show_hidden.get();
-                state.show_hidden.set(enabled);
-                action.set_state(&enabled.to_variant());
+        hidden.connect_change_state(move |_, value| {
+            if let (Some(state), Some(value)) = (weak.upgrade(), value)
+                && let Some(enabled) = value.get::<bool>()
+            {
                 state.data.borrow_mut().show_hidden = enabled;
+                state.schedule_data_save();
+                state.sync_preference_action("hidden", value);
+            }
+        });
+        let weak = self.weak.clone();
+        hidden.connect_state_notify(move |action| {
+            if let Some(state) = weak.upgrade()
+                && let Some(enabled) = action.state().and_then(|value| value.get::<bool>())
+                && state.show_hidden.replace(enabled) != enabled
+            {
                 state.close_bubble();
                 state.update_files();
                 state.queue_search();
-                state.schedule_save();
             }
         });
         window.add_action(&hidden);
         self.setup_kde_connect(&window);
         self.setup_smooth_scroll(&window);
+        self.setup_name_index(&window);
 
         let theme = self.data.borrow().theme.clone();
         let theme = if theme.is_empty() { "system" } else { &theme };
-        self.set_theme(theme);
         let appearance = gio::SimpleAction::new_stateful(
             "appearance",
             Some(glib::VariantTy::STRING),
@@ -212,41 +221,21 @@ impl Window {
             if let (Some(state), Some(value)) = (weak.upgrade(), value)
                 && let Some(mode) = value.str()
             {
-                state.set_theme(mode);
                 state.data.borrow_mut().theme = mode.into();
-                action.set_state(value);
-                state.schedule_save();
+                state.apply_material(action, value);
             }
         });
         window.add_action(&appearance);
 
-        for (name, remove) in [("bookmark", false), ("unbookmark", true)] {
-            let action = gio::SimpleAction::new(name, None);
-            let weak = self.weak.clone();
-            action.connect_activate(move |_, _| {
-                if let Some(state) = weak.upgrade() {
-                    state.modify_bookmark(state.current(), remove);
-                }
-            });
-            window.add_action(&action);
-        }
-        let empty = gio::SimpleAction::new("empty-trash", None);
+        let bookmark = gio::SimpleAction::new("bookmark", None);
         let weak = self.weak.clone();
-        empty.connect_activate(move |_, _| {
+        bookmark.connect_activate(move |_, _| {
             if let Some(state) = weak.upgrade() {
-                state.confirm_empty_trash();
+                state.modify_bookmark(state.current(), false);
             }
         });
-        window.add_action(&empty);
-    }
-
-    fn set_theme(&self, theme: &str) {
-        let scheme = match theme {
-            "light" => adw::ColorScheme::ForceLight,
-            "dark" => adw::ColorScheme::ForceDark,
-            _ => adw::ColorScheme::Default,
-        };
-        adw::StyleManager::default().set_color_scheme(scheme);
+        window.add_action(&bookmark);
+        self.setup_preferences(&window);
     }
 
     pub(super) fn set_bookmark_highlight(&self, shown: bool) {
@@ -354,8 +343,9 @@ impl Window {
                     for bookmark in parse_bookmarks(contents) {
                         state.bookmarks.append(&state.place_button(
                             &bookmark.label,
-                            "folder-symbolic",
+                            &gio::ThemedIcon::new("folder-symbolic").upcast(),
                             gio::File::for_uri(&bookmark.url),
+                            true,
                         ));
                     }
                 }
@@ -475,11 +465,8 @@ impl Window {
         self.devices.append(&heading(&tr("Devices")));
         for mount in mounts {
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-            let button = self.place_button(
-                &mount.name(),
-                "drive-removable-media-symbolic",
-                mount.root(),
-            );
+            let button =
+                self.place_button(&mount.name(), &mount.symbolic_icon(), mount.root(), false);
             button.set_hexpand(true);
             row.append(&button);
             if mount.can_unmount() || mount.can_eject() {
@@ -500,7 +487,7 @@ impl Window {
                         let Some(state) = weak.upgrade() else {
                             return;
                         };
-                        let operation = gtk::MountOperation::new(state.window.upgrade().as_ref());
+                        let operation = state.mount_operation();
                         let result = if mount.can_eject() {
                             mount
                                 .eject_with_operation_future(
@@ -530,25 +517,13 @@ impl Window {
             self.devices.append(&row);
         }
         for volume in volumes {
-            let button = place(&volume.name(), "drive-removable-media-symbolic");
+            let button = place_with_icon(&volume.name(), &volume.symbolic_icon());
+            self.setup_place_menu(&button, PlaceTarget::Volume(volume.clone()));
             let weak = self.weak.clone();
             button.connect_clicked(move |_| {
-                let weak = weak.clone();
-                let volume = volume.clone();
-                glib::spawn_future_local(async move {
-                    let Some(state) = weak.upgrade() else {
-                        return;
-                    };
-                    let operation = gtk::MountOperation::new(state.window.upgrade().as_ref());
-                    if let Err(error) = volume
-                        .mount_future(gio::MountMountFlags::NONE, Some(&operation))
-                        .await
-                    {
-                        state.toast(&error.to_string());
-                    } else if let Some(mount) = volume.get_mount() {
-                        state.navigate(mount.root());
-                    }
-                });
+                if let Some(state) = weak.upgrade() {
+                    state.open_volume(volume.clone(), PlaceAction::Open);
+                }
             });
             self.devices.append(&button);
         }
@@ -576,13 +551,56 @@ impl Window {
         }));
     }
 
+    pub(super) fn open_volume(&self, volume: gio::Volume, action: PlaceAction) {
+        if let Some(mount) = volume.get_mount() {
+            self.perform_place_action(mount.root(), action);
+            return;
+        }
+        if matches!(action, PlaceAction::Properties) {
+            let mut details = tr("Volume is unmounted.");
+            if let Some(uuid) = volume.uuid() {
+                details.push_str(&format!("\n\n{}  {uuid}", tr("UUID")));
+            }
+            self.show_place_info(&volume.name(), &details);
+            return;
+        }
+        let weak = self.weak.clone();
+        let operation = self.mount_operation();
+        glib::spawn_future_local(async move {
+            let result = volume
+                .mount_future(gio::MountMountFlags::NONE, Some(&operation))
+                .await;
+            if let Some(state) = weak.upgrade() {
+                if let Err(error) = result {
+                    state.toast(&glib::markup_escape_text(&error.to_string()));
+                } else if let Some(mount) = volume.get_mount() {
+                    state.perform_place_action(mount.root(), action);
+                }
+            }
+        });
+    }
+
+    pub(super) fn show_place_info(&self, name: &str, details: &str) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        let dialog = adw::AlertDialog::builder()
+            .heading(name)
+            .body(details)
+            .build();
+        dialog.add_response("close", &tr("Close"));
+        dialog.set_close_response("close");
+        dialog.present(Some(&window));
+    }
+
     pub(super) fn confirm_empty_trash(&self) {
-        let window = self.window.upgrade();
-        let dialog = adw::MessageDialog::new(
-            window.as_ref(),
-            Some(&tr("Empty Trash?")),
-            Some(&tr("All items in the Trash will be permanently deleted.")),
-        );
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        let dialog = adw::AlertDialog::builder()
+            .heading(tr("Empty Trash?"))
+            .body(tr("All items in the Trash will be permanently deleted."))
+            .build();
         dialog.add_response("cancel", &tr("Cancel"));
         dialog.add_response("empty", &tr("Empty Trash"));
         dialog.set_close_response("cancel");
@@ -594,7 +612,7 @@ impl Window {
                 state.enqueue(Job::EmptyTrash);
             }
         });
-        dialog.present();
+        dialog.present(Some(&window));
     }
 }
 

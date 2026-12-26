@@ -251,6 +251,7 @@ impl Window {
                 }
             });
             row.add_controller(source);
+            Window::file_row_menu(&row, item, weak.clone());
             item.set_child(Some(&row));
         });
         factory.connect_bind(|_, object| {

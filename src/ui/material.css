@@ -1,0 +1,248 @@
+window.refiled-window {
+  background-color: @m3_surface;
+  color: @m3_on_surface;
+}
+
+.refiled-window .sidebar,
+.refiled-window headerbar {
+  background-color: @m3_surface;
+  color: @m3_on_surface;
+  box-shadow: none;
+}
+
+.refiled-window .sidebar + separator {
+  background: transparent;
+}
+
+.refiled-window .sidebar-toolbar .heading {
+  font-size: 1.16em;
+  font-weight: 800;
+}
+
+.refiled-window .navigation-sidebar {
+  padding: 8px 10px;
+}
+
+.refiled-window .sidebar-heading {
+  color: @m3_on_surface_variant;
+  font-size: 0.9em;
+  font-weight: 700;
+}
+
+.refiled-window .place,
+.refiled-window .bookmark-target {
+  border-radius: 24px;
+}
+
+.refiled-window .place:hover {
+  background: @m3_surface_high;
+}
+
+.refiled-window .place.current-place {
+  background: @m3_secondary_container;
+  color: @m3_on_secondary_container;
+  font-weight: 700;
+}
+
+.refiled-window .file-toolbar {
+  padding: 5px 4px 5px 0;
+}
+
+.refiled-window .navigation-buttons {
+  background-color: @m3_surface_container;
+  border-radius: 999px;
+  padding: 2px;
+}
+
+.refiled-window .file-toolbar button,
+.refiled-window .sidebar-toolbar button {
+  border-radius: 999px;
+}
+
+.refiled-window .file-toolbar > button,
+.refiled-window .file-toolbar > menubutton > button {
+  background-color: @m3_surface_high;
+  color: @m3_on_surface;
+  min-height: 32px;
+  transition: background-color 150ms ease-out, border-radius 210ms cubic-bezier(0.2, 0.8, 0.25, 1);
+}
+
+.refiled-window .file-toolbar > button:hover,
+.refiled-window .file-toolbar > menubutton > button:hover {
+  background-color: @m3_surface_highest;
+  border-radius: 12px;
+}
+
+.refiled-window .file-toolbar > button:checked,
+.refiled-window .file-toolbar > menubutton > button:checked {
+  background-color: @m3_secondary_container;
+  color: @m3_on_secondary_container;
+  border-radius: 12px;
+}
+
+.refiled-window .file-toolbar .path-editor,
+.refiled-window .breadcrumbs,
+.refiled-window .path-editor entry {
+  background-color: @m3_surface_container;
+  color: @m3_on_surface;
+  border-radius: 22px;
+}
+
+.refiled-window .breadcrumbs {
+  min-height: 38px;
+  padding: 0 6px;
+}
+
+.refiled-window .path-parent {
+  color: @m3_on_surface_variant;
+}
+
+.refiled-window .path-current {
+  background-color: @m3_primary_container;
+  color: @m3_on_primary_container;
+  border-radius: 18px;
+  padding: 4px 11px;
+  font-weight: 750;
+}
+
+.refiled-window .file-pane {
+  background-color: @m3_surface_lowest;
+  color: @m3_on_surface;
+  border: 1px solid @m3_outline_variant;
+  border-radius: 24px;
+  margin: 0 9px 9px 0;
+  padding: 6px;
+}
+
+.refiled-window listview,
+.refiled-window gridview {
+  background: transparent;
+  color: @m3_on_surface;
+}
+
+.refiled-window listview > row,
+.refiled-window gridview > child {
+  border-radius: 17px;
+}
+
+.refiled-window listview > row:hover,
+.refiled-window gridview > child:hover {
+  background: @m3_surface_low;
+}
+
+.refiled-window listview > row:selected,
+.refiled-window gridview > child:selected,
+.refiled-window .canvas-item.selected {
+  background: @m3_secondary_container;
+  color: @m3_on_secondary_container;
+}
+
+.refiled-window listview > row:focus-visible,
+.refiled-window gridview > child:focus-visible,
+.refiled-window button:focus-visible,
+.refiled-window entry:focus-visible {
+  outline: 2px solid @m3_primary;
+  outline-offset: -2px;
+}
+
+.refiled-window .workspace {
+  background-color: @m3_surface_low;
+  border-radius: 22px;
+}
+
+.refiled-window .canvas-item,
+.refiled-window .canvas-note {
+  border-radius: 16px;
+}
+
+.refiled-window .canvas-note {
+  background: @m3_tertiary_container;
+  color: @m3_on_tertiary_container;
+  border-color: @m3_outline_variant;
+}
+
+.refiled-window .canvas-item.canvas-target {
+  background: @m3_primary_container;
+  color: @m3_on_primary_container;
+  outline-color: @m3_primary;
+}
+
+.refiled-window .canvas-drop-edge,
+.refiled-window .rubberband,
+.refiled-window .return-drop,
+.refiled-window .bookmark-target.bookmark-hover {
+  background: alpha(@m3_primary, 0.18);
+  border-color: @m3_primary;
+  outline-color: @m3_primary;
+}
+
+.refiled-window .folder-bubble,
+.refiled-window .operation-progress,
+.refiled-window popover > contents {
+  background-color: @m3_surface_high;
+  color: @m3_on_surface;
+  border-color: @m3_outline_variant;
+  border-radius: 20px;
+}
+
+.refiled-window popover modelbutton,
+.refiled-window .file-context-action {
+  border-radius: 12px;
+}
+
+.refiled-window popover modelbutton:hover,
+.refiled-window .file-context-action:hover {
+  background-color: @m3_surface_highest;
+}
+
+.refiled-window floating-sheet > sheet {
+  background-color: @m3_surface_container;
+  color: @m3_on_surface;
+  border-radius: 28px;
+  outline-color: @m3_outline_variant;
+}
+
+.refiled-window floating-sheet headerbar {
+  background: transparent;
+}
+
+.refiled-window viewswitcher button.toggle {
+  border-radius: 999px;
+}
+
+.refiled-window viewswitcher button.toggle:checked {
+  background: @m3_secondary_container;
+  color: @m3_on_secondary_container;
+}
+
+.refiled-window dialog .title,
+.refiled-window preferencesgroup > box > box > .heading {
+  font-weight: 750;
+}
+
+.refiled-window preferencespage list.boxed-list {
+  background: @m3_surface_high;
+  color: @m3_on_surface;
+  border-radius: 20px;
+}
+
+.refiled-window preferencespage list.boxed-list > row {
+  padding-top: 2px;
+  padding-bottom: 2px;
+}
+
+.refiled-window dialog searchentry,
+.refiled-window .note-input {
+  border-radius: 18px;
+}
+
+.refiled-window button.suggested-action,
+.refiled-window .file-toolbar > button.suggested-action,
+.refiled-window switch:checked {
+  background-color: @m3_primary;
+  color: @m3_on_primary;
+}
+
+.refiled-window switch:checked > slider {
+  background-color: @m3_on_primary;
+}

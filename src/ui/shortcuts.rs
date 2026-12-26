@@ -39,12 +39,14 @@ impl Window {
                 key
             };
             let action = match (key, modifiers) {
+                (gdk::Key::comma, mods) if mods == primary => Some("preferences"),
                 (gdk::Key::l, mods) if mods == primary => Some("edit-path"),
                 (gdk::Key::f, mods) if mods == primary => Some("search-folder"),
                 (gdk::Key::f, mods) if mods == primary | shift => Some("search-device"),
                 (gdk::Key::h, mods) if mods == primary && !editing => Some("hidden"),
                 (gdk::Key::d, mods) if mods == primary && !editing => Some("bookmark"),
                 (gdk::Key::z, mods) if mods == primary && !editing => Some("undo"),
+                (gdk::Key::n, mods) if mods == primary && !editing => Some("new-window"),
                 _ => None,
             };
             if let Some(action) = action.and_then(|name| window.lookup_action(name)) {
@@ -59,6 +61,29 @@ impl Window {
             let in_menu = focus.is_some_and(|focus| {
                 focus.is::<gtk::Popover>() || focus.ancestor(gtk::Popover::static_type()).is_some()
             });
+            if !in_menu && (modifiers == primary || modifiers == primary | shift) {
+                let steps = match key {
+                    gdk::Key::plus | gdk::Key::equal | gdk::Key::KP_Add => 1,
+                    gdk::Key::minus | gdk::Key::underscore | gdk::Key::KP_Subtract => -1,
+                    _ => 0,
+                };
+                if steps != 0 {
+                    state.clear_typeahead();
+                    if canvas {
+                        let root = &state.canvas.root;
+                        state.zoom_canvas(
+                            crate::storage::Point::new(
+                                f64::from(root.width()) / 2.0,
+                                f64::from(root.height()) / 2.0,
+                            ),
+                            1.2_f64.powi(i32::from(steps)),
+                        );
+                    } else {
+                        state.change_icon_size(steps);
+                    }
+                    return glib::Propagation::Stop;
+                }
+            }
             if !in_menu && state.typeahead_key(key, modifiers, canvas) {
                 return glib::Propagation::Stop;
             }

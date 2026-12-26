@@ -6,6 +6,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub const DEFAULT_MATERIAL_SEED: &str = "#7457c5";
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Point {
     pub x: f64,
@@ -84,6 +86,13 @@ pub struct Data {
     pub theme: String,
     pub kde_connect: bool,
     pub smooth_scroll: bool,
+    pub icon_zoom: i8,
+    pub search_index: bool,
+    pub blur_dialogs: bool,
+    pub material_expressive: bool,
+    pub material_seed: String,
+    pub material_caelestia: bool,
+    pub rounded_icons: bool,
 }
 
 impl Default for Data {
@@ -96,6 +105,13 @@ impl Default for Data {
             theme: String::new(),
             kde_connect: false,
             smooth_scroll: true,
+            icon_zoom: 0,
+            search_index: false,
+            blur_dialogs: true,
+            material_expressive: false,
+            material_seed: DEFAULT_MATERIAL_SEED.into(),
+            material_caelestia: false,
+            rounded_icons: false,
         }
     }
 }
@@ -167,11 +183,28 @@ mod tests {
         data.kde_connect = true;
         assert!(data.smooth_scroll);
         data.smooth_scroll = false;
+        data.icon_zoom = 2;
+        assert!(data.blur_dialogs);
+        data.blur_dialogs = false;
+        assert!(!data.material_expressive);
+        assert_eq!(data.material_seed, DEFAULT_MATERIAL_SEED);
+        data.material_expressive = true;
+        data.material_seed = "#108b6d".into();
+        assert!(!data.material_caelestia);
+        data.material_caelestia = true;
+        assert!(!data.rounded_icons);
+        data.rounded_icons = true;
         data.save(&path).unwrap();
         let restored = Data::load_with_legacy(&path, &legacy).unwrap();
         assert!(restored.grid);
         assert!(restored.kde_connect);
         assert!(!restored.smooth_scroll);
+        assert_eq!(restored.icon_zoom, 2);
+        assert!(!restored.blur_dialogs);
+        assert!(restored.material_expressive);
+        assert_eq!(restored.material_seed, "#108b6d");
+        assert!(restored.material_caelestia);
+        assert!(restored.rounded_icons);
         assert_eq!(restored.folder_sorts.get("file:///one"), Some(&folder_sort));
         assert!(!restored.folder_sorts.contains_key("file:///two"));
         assert!(restored.folders["file:///one"].open);
@@ -196,6 +229,7 @@ mod tests {
     fn enables_smooth_scroll_for_existing_settings_without_the_option() {
         let data: Data = serde_json::from_str(r#"{"grid":true}"#).unwrap();
         assert!(data.smooth_scroll);
+        assert!(data.blur_dialogs);
     }
 
     #[test]

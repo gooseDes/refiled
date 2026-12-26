@@ -1,3 +1,16 @@
+window.refiled-window {
+  background-color: @theme_bg_color;
+  background-color: var(--window-bg-color, @theme_bg_color);
+}
+.refiled-window .sidebar {
+  background-color: @theme_bg_color;
+  background-color: var(--sidebar-bg-color, var(--window-bg-color, @theme_bg_color));
+  color: @theme_fg_color;
+  color: var(--sidebar-fg-color, var(--window-fg-color, @theme_fg_color));
+}
+.refiled-window .sidebar:backdrop {
+  background-color: var(--sidebar-backdrop-color, var(--sidebar-bg-color, var(--window-bg-color, @theme_bg_color)));
+}
 .navigation-sidebar { padding: 8px; }
 .place { padding: 8px 10px; }
 .place.current-place {
@@ -108,3 +121,18 @@
 .canvas-note > label { padding: 9px 11px; }
 .note-dialog-content { padding: 8px 16px 18px; }
 .note-input { border: 1px solid var(--border-color, @borders); border-radius: 8px; }
+
+.back-swipe-halo, .back-swipe-core { border-radius: 999px; }
+.back-swipe-halo { background-color: alpha(var(--popover-bg-color, @theme_bg_color), 0.58); }
+.back-swipe-core {
+  background-color: var(--popover-bg-color, @theme_bg_color);
+  color: var(--popover-fg-color, @theme_fg_color);
+  box-shadow: 0 2px 9px alpha(black, 0.22);
+  transition: background-color 90ms ease-out, color 90ms ease-out;
+}
+.back-swipe-core label { font-size: 23px; font-weight: 600; }
+.back-swipe.armed .back-swipe-halo { background-color: alpha(var(--accent-bg-color, @theme_selected_bg_color), 0.25); }
+.back-swipe.armed .back-swipe-core {
+  background-color: var(--accent-bg-color, @theme_selected_bg_color);
+  color: var(--accent-fg-color, @theme_selected_fg_color);
+}

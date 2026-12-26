@@ -339,18 +339,15 @@ impl Canvas {
             {
                 return glib::Propagation::Proceed;
             }
-            if let Some(state) = state.upgrade() {
-                let (camera, zoom) = state.canvas.camera_target.get().unwrap_or_else(|| {
-                    let layout = state.layout.borrow();
-                    (layout.camera, layout.zoom)
-                });
-                let mut target = Layout {
-                    camera,
-                    zoom,
-                    ..Layout::default()
+            if dy != 0.0
+                && let Some(state) = state.upgrade()
+            {
+                let scale = if controller.unit() == gdk::ScrollUnit::Surface {
+                    0.003
+                } else {
+                    0.16
                 };
-                target.zoom_at(state.canvas.pointer.get(), zoom * (-0.14 * dy).exp());
-                state.move_camera(target.camera, target.zoom);
+                state.zoom_canvas(state.canvas.pointer.get(), (-scale * dy).exp());
             }
             glib::Propagation::Stop
         });
@@ -866,6 +863,22 @@ impl Window {
                 }
             },
         ));
+    }
+
+    pub(super) fn zoom_canvas(&self, anchor: Point, factor: f64) {
+        let (camera, zoom) = self.canvas.camera_target.get().unwrap_or_else(|| {
+            let layout = self.layout.borrow();
+            (layout.camera, layout.zoom)
+        });
+        let mut target = Layout {
+            camera,
+            zoom,
+            ..Layout::default()
+        };
+        target.zoom_at(anchor, zoom * factor);
+        if target.zoom != zoom {
+            self.move_camera(target.camera, target.zoom);
+        }
     }
 
     fn set_lift(&self, group: Option<&[(String, Point)]>) {
@@ -1399,14 +1412,7 @@ pub fn drag_source(
     source.connect_prepare(move |source, _, _| {
         let payload = get_payload()?;
         if let Some(row) = weak.upgrade() {
-            let icon = payload.entry.icon();
-            let picture = gtk::IconTheme::for_display(&row.display()).lookup_by_gicon(
-                &icon,
-                42,
-                row.scale_factor(),
-                row.direction(),
-                gtk::IconLookupFlags::empty(),
-            );
+            let picture = super::rounded_icons::drag_icon(&row, &payload.entry.icon(), 42);
             source.set_icon(Some(&picture), 21, 21);
         }
         let file_list = gdk::FileList::from_array(std::slice::from_ref(&payload.entry.file));

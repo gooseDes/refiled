@@ -66,6 +66,9 @@ impl Window {
     }
 
     pub(super) fn context_files(&self, entry: &Entry, canvas: bool) -> Vec<gio::File> {
+        if self.search.scope.get().is_some() {
+            return vec![entry.file.clone()];
+        }
         let selected = self.selected_files(canvas);
         if selected.iter().any(|file| file.equal(&entry.file)) {
             selected

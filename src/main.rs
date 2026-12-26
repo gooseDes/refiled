@@ -1,5 +1,6 @@
 mod files;
 mod physics;
+mod search_index;
 mod storage;
 mod ui;
 
@@ -125,7 +126,12 @@ fn home() -> gio::File {
     gio::File::for_path(glib::home_dir())
 }
 
-fn browse(app: &adw::Application, session: &ui::Session, files: &[gio::File], new_window: bool) {
+fn browse(
+    app: &adw::Application,
+    session: &Rc<ui::Session>,
+    files: &[gio::File],
+    new_window: bool,
+) {
     if files.is_empty() {
         if new_window {
             ui::Window::open_at(app, session, home());
@@ -151,7 +157,7 @@ fn browse(app: &adw::Application, session: &ui::Session, files: &[gio::File], ne
 
 fn select_files(
     app: &adw::Application,
-    session: &ui::Session,
+    session: &Rc<ui::Session>,
     files: Vec<gio::File>,
     new_window: bool,
 ) {

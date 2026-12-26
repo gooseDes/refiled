@@ -1,0 +1,278 @@
+use super::{
+    Window,
+    icon_zoom::{MAX_ZOOM, MIN_ZOOM},
+};
+use adw::prelude::*;
+use gettextrs::gettext as tr;
+use gtk::{gio, glib};
+
+const THEMES: [&str; 3] = ["system", "light", "dark"];
+
+impl Window {
+    pub(super) fn setup_preferences(&self, window: &adw::ApplicationWindow) {
+        self.setup_material(window);
+        self.setup_rounded_icons(window);
+        let open = gio::SimpleAction::new("preferences", None);
+        let weak = self.weak.clone();
+        open.connect_activate(move |_, _| {
+            if let Some(state) = weak.upgrade() {
+                state.show_preferences();
+            }
+        });
+        window.add_action(&open);
+
+        let blur = gio::SimpleAction::new_stateful(
+            "blur-dialogs",
+            None,
+            &self.data.borrow().blur_dialogs.to_variant(),
+        );
+        let weak = self.weak.clone();
+        blur.connect_change_state(move |_, value| {
+            if let (Some(state), Some(value)) = (weak.upgrade(), value)
+                && let Some(enabled) = value.get::<bool>()
+            {
+                state.data.borrow_mut().blur_dialogs = enabled;
+                state.schedule_data_save();
+                state.sync_preference_action("blur-dialogs", value);
+            }
+        });
+        let weak = self.weak.clone();
+        blur.connect_state_notify(move |_| {
+            if let Some(state) = weak.upgrade() {
+                state.refresh_dialog_blur();
+            }
+        });
+        window.add_action(&blur);
+    }
+
+    pub(super) fn sync_preference_action(&self, name: &str, value: &glib::Variant) {
+        if let Some(app) = self
+            .window
+            .upgrade()
+            .and_then(|window| window.application())
+        {
+            for window in app.windows() {
+                if let Some(action) = window
+                    .downcast_ref::<adw::ApplicationWindow>()
+                    .and_then(|window| window.lookup_action(name))
+                    .and_downcast::<gio::SimpleAction>()
+                {
+                    action.set_state(value);
+                }
+            }
+        }
+    }
+
+    fn show_preferences(&self) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        if window.visible_dialog().is_some() {
+            return;
+        }
+        let dialog = adw::PreferencesDialog::builder()
+            .title(tr("Settings"))
+            .content_width(640)
+            .content_height(620)
+            .search_enabled(true)
+            .build();
+
+        let general = adw::PreferencesPage::builder()
+            .title(tr("General"))
+            .icon_name("preferences-system-symbolic")
+            .build();
+        let appearance = adw::PreferencesGroup::builder()
+            .title(tr("Appearance"))
+            .build();
+        appearance.add(&toggle(
+            &window,
+            "material-expressive",
+            &tr("Material 3 Expressive"),
+            &tr("Use rounded surfaces and a custom color palette."),
+        ));
+        let material = preference_state(&window, "material-expressive");
+        let sync = preference_state(&window, "material-caelestia");
+        let sync_row = toggle(
+            &window,
+            "material-caelestia",
+            &tr("Sync with Caelestia"),
+            &tr("Follow Caelestia’s palette and light or dark mode as they change."),
+        );
+        gtk::ClosureExpression::with_callback([&material], |values| preference_active(&values[1]))
+            .bind(&sync_row, "sensitive", gtk::Widget::NONE);
+        appearance.add(&sync_row);
+        let seed_row = super::material::seed_row(&window);
+        gtk::ClosureExpression::with_callback([&material, &sync], |values| {
+            preference_active(&values[1]) && !preference_active(&values[2])
+        })
+        .bind(&seed_row, "sensitive", gtk::Widget::NONE);
+        appearance.add(&seed_row);
+        appearance.add(&toggle(
+            &window,
+            "rounded-icons",
+            &tr("Material Symbols Rounded Filled"),
+            &tr("Use filled, rounded icons that follow the interface colors."),
+        ));
+        if let Some(action) = window.lookup_action("appearance") {
+            let names = [tr("System"), tr("Light"), tr("Dark")];
+            let names: Vec<_> = names.iter().map(String::as_str).collect();
+            let combo = adw::ComboRow::builder()
+                .title(tr("Color Scheme"))
+                .model(&gtk::StringList::new(&names))
+                .build();
+            gtk::ClosureExpression::with_callback([&material, &sync], |values| {
+                !(preference_active(&values[1]) && preference_active(&values[2]))
+            })
+            .bind(&combo, "sensitive", gtk::Widget::NONE);
+            action
+                .bind_property("state", &combo, "selected")
+                .transform_to(|_, value: glib::Variant| {
+                    THEMES
+                        .iter()
+                        .position(|mode| Some(*mode) == value.str())
+                        .map(|index| index as u32)
+                })
+                .sync_create()
+                .build();
+            combo.connect_selected_notify(move |row| {
+                if let Some(mode) = THEMES.get(row.selected() as usize)
+                    && action
+                        .state()
+                        .and_then(|state| state.str().map(str::to_owned))
+                        .as_deref()
+                        != Some(mode)
+                {
+                    action.activate(Some(&mode.to_variant()));
+                }
+            });
+            appearance.add(&combo);
+        }
+        appearance.add(&toggle(
+            &window,
+            "blur-dialogs",
+            &tr("Blur Behind Dialogs"),
+            &tr("Soften the file view behind settings and other dialogs."),
+        ));
+        general.add(&appearance);
+
+        let browsing = adw::PreferencesGroup::builder()
+            .title(tr("Files and Folders"))
+            .build();
+        browsing.add(&toggle(
+            &window,
+            "hidden",
+            &tr("Show Hidden Files"),
+            &tr("Show files and folders whose names start with a dot."),
+        ));
+        browsing.add(&toggle(
+            &window,
+            "smooth-scroll",
+            &tr("Smooth Scrolling"),
+            &tr("Animate mouse-wheel scrolling and jumps to matching files."),
+        ));
+        let icon_names = [
+            tr("Smallest"),
+            tr("Small"),
+            tr("Standard"),
+            tr("Large"),
+            tr("Larger"),
+            tr("Extra Large"),
+            tr("Largest"),
+        ];
+        let labels: Vec<_> = icon_names.iter().map(String::as_str).collect();
+        let zoom = self.data.borrow().icon_zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        let icons = adw::ComboRow::builder()
+            .title(tr("Icon Size"))
+            .subtitle(tr("Applies to the list and grid."))
+            .model(&gtk::StringList::new(&labels))
+            .selected((zoom - MIN_ZOOM) as u32)
+            .build();
+        let weak = self.weak.clone();
+        icons.connect_selected_notify(move |row| {
+            if let Some(state) = weak.upgrade()
+                && row.selected() < (MAX_ZOOM - MIN_ZOOM + 1) as u32
+            {
+                let zoom = state.data.borrow().icon_zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+                state.change_icon_size(MIN_ZOOM + row.selected() as i8 - zoom);
+            }
+        });
+        browsing.add(&icons);
+        general.add(&browsing);
+        dialog.add(&general);
+
+        let search = adw::PreferencesPage::builder()
+            .title(tr("Search"))
+            .icon_name("system-search-symbolic")
+            .build();
+        let indexing = adw::PreferencesGroup::builder()
+            .title(tr("Global Search"))
+            .build();
+        indexing.add(&toggle(
+            &window, "index-file-names", &tr("Index Local File Names"),
+            &tr("Use a background index to find files faster. Removable drives are searched on demand."),
+        ));
+        search.add(&indexing);
+        dialog.add(&search);
+
+        let devices = adw::PreferencesPage::builder()
+            .title(tr("Devices"))
+            .icon_name("phone-symbolic")
+            .build();
+        let integration = adw::PreferencesGroup::builder()
+            .title(tr("Connected Devices"))
+            .build();
+        integration.add(&toggle(
+            &window,
+            "kde-connect",
+            &tr("KDE Connect"),
+            &tr("Send files to paired devices and browse their shared folders."),
+        ));
+        devices.add(&integration);
+        dialog.add(&devices);
+        dialog.present(Some(&window));
+    }
+}
+
+fn preference_state(window: &adw::ApplicationWindow, name: &str) -> gtk::PropertyExpression {
+    let action = window.lookup_action(name).expect("registered preference");
+    gtk::PropertyExpression::new(
+        action.type_(),
+        Some(gtk::ConstantExpression::new(action.to_value())),
+        "state",
+    )
+}
+
+fn preference_active(value: &glib::Value) -> bool {
+    value
+        .get::<glib::Variant>()
+        .ok()
+        .and_then(|state| state.get::<bool>())
+        == Some(true)
+}
+
+fn toggle(
+    window: &adw::ApplicationWindow,
+    name: &str,
+    title: &str,
+    subtitle: &str,
+) -> adw::SwitchRow {
+    let row = adw::SwitchRow::builder()
+        .title(title)
+        .subtitle(subtitle)
+        .build();
+    let Some(action) = window.lookup_action(name) else {
+        row.set_sensitive(false);
+        return row;
+    };
+    action
+        .bind_property("state", &row, "active")
+        .transform_to(|_, value: glib::Variant| value.get::<bool>())
+        .sync_create()
+        .build();
+    row.connect_active_notify(move |row| {
+        if action.state().and_then(|value| value.get::<bool>()) != Some(row.is_active()) {
+            action.activate(None);
+        }
+    });
+    row
+}

@@ -58,7 +58,8 @@ impl Entry {
 
     pub fn icon(&self) -> gio::Icon {
         if self.is_folder() {
-            gio::ThemedIcon::new("folder").upcast()
+            special_folder_icon(&self.file, false)
+                .unwrap_or_else(|| gio::ThemedIcon::new("folder").upcast())
         } else {
             self.content_type()
                 .map(|mime| gio::content_type_get_icon(&mime))
@@ -69,6 +70,43 @@ impl Entry {
     pub fn uri(&self) -> glib::GString {
         self.file.uri()
     }
+}
+
+pub fn special_folder_icon(file: &gio::File, symbolic: bool) -> Option<gio::Icon> {
+    use glib::UserDirectory::*;
+    thread_local! {
+        static LOCATIONS: Vec<(gio::File, &'static str)> = {
+            let home = glib::home_dir();
+            let mut folders = vec![(gio::File::for_path(&home), "user-home")];
+            folders.extend([
+                (Desktop, "user-desktop"),
+                (Documents, "folder-documents"),
+                (Downloads, "folder-download"),
+                (Music, "folder-music"),
+                (Pictures, "folder-pictures"),
+                (PublicShare, "folder-publicshare"),
+                (Templates, "folder-templates"),
+                (Videos, "folder-videos"),
+            ].into_iter().filter_map(|(dir, icon)| {
+                let path = glib::user_special_dir(dir).filter(|path| *path != home)?;
+                Some((gio::File::for_path(path), icon))
+            }));
+            folders
+        };
+    }
+    if !file.is_native() {
+        return None;
+    }
+    LOCATIONS.with(|folders| {
+        let (_, name) = folders.iter().find(|(folder, _)| folder.equal(file))?;
+        let symbolic_name = format!("{name}-symbolic");
+        let names = if symbolic {
+            [symbolic_name.as_str(), "folder-symbolic", *name, "folder"]
+        } else {
+            [*name, "folder", symbolic_name.as_str(), "folder-symbolic"]
+        };
+        Some(gio::ThemedIcon::from_names(&names).upcast())
+    })
 }
 
 pub async fn read_folder(folder: &gio::File) -> Result<Vec<Entry>, glib::Error> {

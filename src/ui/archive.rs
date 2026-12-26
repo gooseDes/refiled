@@ -62,6 +62,7 @@ pub(super) enum Error {
 pub(super) enum Action {
     Browse {
         from: gio::File,
+        new_window: bool,
     },
     Extract {
         destination: gio::File,
@@ -379,12 +380,13 @@ impl Window {
             .map_or_else(|| file.parent(), |archive| archive.parent())
     }
 
-    pub(super) fn open_archive(&self, file: gio::File) {
+    pub(super) fn open_archive(&self, file: gio::File, new_window: bool) {
         self.enqueue(Job::Archive {
             file,
             password: None,
             action: Action::Browse {
                 from: self.current(),
+                new_window,
             },
         });
     }
@@ -419,10 +421,12 @@ impl Window {
             .initial_folder(&initial)
             .modal(true)
             .build();
+        let blur = self.native_modal();
         let response = dialog.select_folder_future(Some(&window));
         let weak = self.weak.clone();
         glib::spawn_future_local(async move {
             let result = response.await;
+            drop(blur);
             let Some(state) = weak.upgrade() else {
                 return;
             };
@@ -537,13 +541,17 @@ impl Window {
             .path()
             .ok_or_else(|| Error::Failed(tr("Choose a local archive.")))?;
         match action {
-            Action::Browse { from } => {
+            Action::Browse { from, new_window } => {
                 let result = Archive::browse(input, file.clone(), password, cancel).await;
-                if self.current().equal(from) {
+                if *new_window || self.current().equal(from) {
                     let archive = result?;
                     let root = archive.root.clone();
                     self.archives.borrow_mut().push(Rc::new(archive));
-                    self.navigate(root);
+                    if *new_window {
+                        self.open_in_new_window(root);
+                    } else {
+                        self.navigate(root);
+                    }
                 }
             }
             Action::Extract {
