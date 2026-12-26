@@ -1,8 +1,10 @@
 mod archive;
 mod back_swipe;
+mod batch_rename;
 mod bubble;
 mod canvas;
 mod clipboard;
+mod compression;
 mod context;
 mod conversion;
 mod copy_files;
@@ -29,6 +31,7 @@ mod scroll;
 mod search;
 mod shortcuts;
 mod sorting;
+mod tabs;
 mod typeahead;
 mod view_motion;
 mod views;
@@ -48,7 +51,7 @@ use std::{
 };
 use views::{factory, status};
 
-struct History {
+pub(super) struct History {
     folders: Vec<gio::File>,
     index: usize,
 }
@@ -68,7 +71,7 @@ pub struct Window {
     session: Rc<Session>,
     window: glib::WeakRef<adw::ApplicationWindow>,
     weak: Weak<Self>,
-    history: RefCell<History>,
+    tabs: tabs::Tabs,
     entries: RefCell<Vec<Entry>>,
     monitor: RefCell<Option<folder_watch::FolderWatch>>,
     reload_timer: RefCell<Option<glib::SourceId>>,
@@ -150,6 +153,27 @@ pub fn icon_button(icon: &str, tooltip: &str) -> gtk::Button {
 
 impl Window {
     pub fn open_at(app: &adw::Application, session: &Rc<Session>, folder: gio::File) -> Rc<Self> {
+        Self::open_window(app, session, Some(folder), false)
+    }
+
+    pub fn restore_tabs(app: &adw::Application, session: &Rc<Session>) -> Rc<Self> {
+        Self::open_window(app, session, None, true)
+    }
+
+    pub fn restore_tabs_at(
+        app: &adw::Application,
+        session: &Rc<Session>,
+        folder: gio::File,
+    ) -> Rc<Self> {
+        Self::open_window(app, session, Some(folder), true)
+    }
+
+    fn open_window(
+        app: &adw::Application,
+        session: &Rc<Session>,
+        folder: Option<gio::File>,
+        restore_tabs: bool,
+    ) -> Rc<Self> {
         let mut load_error = None;
         let data = session.data.get_or_init(|| {
             let css = gtk::CssProvider::new();
@@ -274,6 +298,8 @@ impl Window {
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
         content.set_hexpand(true);
         content.append(&header);
+        let tabs = tabs::Tabs::new(folder, restore_tabs, &data.borrow());
+        content.append(&tabs.bar);
         let search = search::Search::new();
         let archive_notice = adw::Banner::new(&tr("Archive preview. Copy files out to edit them."));
         content.append(&archive_notice);
@@ -360,10 +386,7 @@ impl Window {
             session: session.clone(),
             window: window.downgrade(),
             weak: weak.clone(),
-            history: RefCell::new(History {
-                folders: vec![folder],
-                index: 0,
-            }),
+            tabs,
             entries: RefCell::new(Vec::new()),
             monitor: RefCell::new(None),
             reload_timer: RefCell::new(None),
@@ -437,7 +460,7 @@ impl Window {
         });
         window.connect_close_request({
             let state = state.clone();
-            move |_| {
+            move |window| {
                 if state.operations.cancel.borrow().is_some() {
                     state.toast(&tr(
                         "Wait for the file operation to finish, or cancel it first.",
@@ -454,6 +477,15 @@ impl Window {
                 state.monitor.take();
                 state.row_updates.cancel();
                 state.close_bubble();
+                if window.application().is_some_and(|app| {
+                    app.windows()
+                        .iter()
+                        .filter(|window| window.is::<adw::ApplicationWindow>())
+                        .count()
+                        == 1
+                }) {
+                    state.save_tabs();
+                }
                 state.flush_save();
                 glib::Propagation::Proceed
             }
@@ -504,6 +536,7 @@ impl Window {
         state.setup_empty_menu();
         state.setup();
         state.setup_sorting(&window);
+        state.setup_tabs(&window);
         state.open_location();
         window.present();
         if let Some(error) = load_error {
@@ -654,7 +687,8 @@ impl Window {
     }
 
     fn current(&self) -> gio::File {
-        let history = self.history.borrow();
+        let histories = self.tabs.histories.borrow();
+        let history = &histories[self.tabs.active.get()];
         history.folders[history.index].clone()
     }
 
@@ -681,18 +715,20 @@ impl Window {
         self.folder_origin.set(origin);
         self.stop_flight();
         self.interrupt_camera();
-        let mut history = self.history.borrow_mut();
+        let mut histories = self.tabs.histories.borrow_mut();
+        let history = &mut histories[self.tabs.active.get()];
         let next = history.index + 1;
         history.folders.truncate(next);
         history.folders.push(file);
         history.index = next;
-        drop(history);
+        drop(histories);
         self.open_location();
     }
 
     fn step(&self, direction: isize) {
         let next = {
-            let history = self.history.borrow();
+            let histories = self.tabs.histories.borrow();
+            let history = &histories[self.tabs.active.get()];
             history
                 .index
                 .checked_add_signed(direction)
@@ -703,7 +739,7 @@ impl Window {
             self.folder_origin.set(None);
             self.stop_flight();
             self.interrupt_camera();
-            self.history.borrow_mut().index = index;
+            self.tabs.histories.borrow_mut()[self.tabs.active.get()].index = index;
             self.open_location();
         }
     }
@@ -727,11 +763,13 @@ impl Window {
         self.archive_notice.set_revealed(archived);
         self.canvas_button.set_visible(!archived);
         self.highlight_current_place(&folder);
-        let history = self.history.borrow();
+        let histories = self.tabs.histories.borrow();
+        let history = &histories[self.tabs.active.get()];
         self.back.set_sensitive(history.index > 0);
         self.forward
             .set_sensitive(history.index + 1 < history.folders.len());
-        drop(history);
+        drop(histories);
+        self.update_tab_titles();
         self.canvas.selected.borrow_mut().clear();
         self.layout.replace(
             self.data
@@ -886,6 +924,7 @@ impl Window {
             .build();
         self.breadcrumb.append(&spacer);
         let menu = gio::Menu::new();
+        menu.append(Some(&tr("Open in New Tab")), Some("win.new-tab"));
         menu.append(Some(&tr("Open in New Window")), Some("win.new-window"));
         for file in &path[..current] {
             let item = gio::MenuItem::new(Some(&location_name(file, &home)), None);

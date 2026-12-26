@@ -1,5 +1,6 @@
 use super::{
     Window, archive,
+    compression::{self, Media},
     conversion::{self, Format},
     hero::{IconPose, Landing},
 };
@@ -32,11 +33,13 @@ impl Change {
 
 pub(super) enum Job {
     Move(Vec<Change>),
+    RenameBatch(Vec<Change>),
     Undo,
     Trash(Vec<gio::File>),
     Restore(Change),
     EmptyTrash,
     Convert(gio::File, Format),
+    Compress(gio::File, Media, u64),
     Archive {
         file: gio::File,
         password: Option<String>,
@@ -60,7 +63,7 @@ pub struct Operations {
 impl Window {
     pub(super) fn enqueue(&self, job: Job) {
         let changes_archive = match &job {
-            Job::Move(changes) => changes.iter().any(|change| {
+            Job::Move(changes) | Job::RenameBatch(changes) => changes.iter().any(|change| {
                 self.archive_contains(&change.movement.from)
                     || self.archive_contains(&change.movement.to)
             }),
@@ -74,7 +77,7 @@ impl Window {
                 self.archive_contains(destination)
                     || (*cut && files.iter().any(|file| self.archive_contains(file)))
             }
-            Job::Convert(file, _) => self.archive_contains(file),
+            Job::Convert(file, _) | Job::Compress(file, ..) => self.archive_contains(file),
             _ => false,
         };
         if changes_archive {
@@ -112,6 +115,37 @@ impl Window {
                     let (completed, _) = state.run_changes(changes, &cancel).await;
                     if !completed.is_empty() {
                         state.operations.undo.borrow_mut().push(completed);
+                    }
+                }
+                Job::RenameBatch(changes) => {
+                    let validation =
+                        super::batch_rename::validate_destinations(&changes, &cancel).await;
+                    match validation {
+                        Ok(()) => {
+                            let (completed, _) = state.run_changes(changes, &cancel).await;
+                            for change in &completed {
+                                state.update_cut_location(
+                                    &change.movement.from,
+                                    &change.movement.to,
+                                );
+                            }
+                            if !completed.is_empty() {
+                                let current = state.current();
+                                state.pending_selection.replace(
+                                    completed
+                                        .iter()
+                                        .map(|change| &change.movement.to)
+                                        .filter(|file| {
+                                            file.parent()
+                                                .is_some_and(|parent| parent.equal(&current))
+                                        })
+                                        .cloned()
+                                        .collect(),
+                                );
+                                state.operations.undo.borrow_mut().push(completed);
+                            }
+                        }
+                        Err(error) => state.operation_error(&error),
                     }
                 }
                 Job::Undo => {
@@ -179,18 +213,32 @@ impl Window {
                 } => {
                     state.run_archive(file, password, action, &cancel).await;
                 }
-                Job::Convert(file, format) => {
-                    state.progress.set_text(Some(&tr("Converting…")));
+                job @ (Job::Convert(..) | Job::Compress(..)) => {
+                    let compressing = matches!(job, Job::Compress(..));
+                    let (label, failure) = if compressing {
+                        (tr("Compressing…"), tr("Compression failed:"))
+                    } else {
+                        (tr("Converting…"), tr("Conversion failed:"))
+                    };
+                    state.progress.set_text(Some(&label));
                     let progress = state.progress.clone();
                     let pulse =
                         glib::timeout_add_local(std::time::Duration::from_millis(110), move || {
                             progress.pulse();
                             glib::ControlFlow::Continue
                         });
-                    let result = conversion::convert(&file, format, &cancel).await;
+                    let result = match job {
+                        Job::Convert(file, format) => {
+                            conversion::convert(&file, format, &cancel).await.map(Some)
+                        }
+                        Job::Compress(file, media, limit) => {
+                            compression::compress(&file, media, limit, &cancel).await
+                        }
+                        _ => unreachable!(),
+                    };
                     pulse.remove();
                     match result {
-                        Ok(output) => {
+                        Ok(Some(output)) => {
                             let name = output.basename().unwrap_or_default();
                             state.toast(&format!(
                                 "{} {}",
@@ -198,10 +246,13 @@ impl Window {
                                 glib::markup_escape_text(&name.to_string_lossy())
                             ));
                         }
+                        Ok(None) => {
+                            state.toast(&tr("The file already fits within the selected size."))
+                        }
                         Err(error) if !cancel.is_cancelled() => {
                             state.toast(&format!(
                                 "{} {}",
-                                tr("Conversion failed:"),
+                                failure,
                                 glib::markup_escape_text(&error.to_string())
                             ));
                         }

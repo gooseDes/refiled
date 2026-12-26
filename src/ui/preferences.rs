@@ -7,6 +7,7 @@ use gettextrs::gettext as tr;
 use gtk::{gio, glib};
 
 const THEMES: [&str; 3] = ["system", "light", "dark"];
+const FOLDER_TYPE: &str = "inode/directory";
 
 impl Window {
     pub(super) fn setup_preferences(&self, window: &adw::ApplicationWindow) {
@@ -158,6 +159,7 @@ impl Window {
         let browsing = adw::PreferencesGroup::builder()
             .title(tr("Files and Folders"))
             .build();
+        browsing.add(&default_file_manager_row(&dialog));
         browsing.add(&toggle(
             &window,
             "hidden",
@@ -231,6 +233,69 @@ impl Window {
         dialog.add(&devices);
         dialog.present(Some(&window));
     }
+}
+
+fn default_file_manager_row(dialog: &adw::PreferencesDialog) -> adw::ActionRow {
+    let row = adw::ActionRow::builder()
+        .title(tr("Default File Manager"))
+        .build();
+    let button = gtk::Button::builder()
+        .label(tr("Set as Default"))
+        .valign(gtk::Align::Center)
+        .build();
+    row.add_suffix(&button);
+    row.set_activatable_widget(Some(&button));
+
+    let desktop_id = format!("{}.desktop", crate::APP_ID);
+    refresh_default_file_manager(&row, &button, &desktop_id);
+    let row_ref = row.downgrade();
+    let dialog_ref = dialog.downgrade();
+    button.connect_clicked(move |button| {
+        let (Some(row), Some(dialog)) = (row_ref.upgrade(), dialog_ref.upgrade()) else {
+            return;
+        };
+        if let Some(app) = installed_file_manager(&desktop_id) {
+            match app.set_as_default_for_type(FOLDER_TYPE) {
+                Ok(()) if is_default_file_manager(&desktop_id) => {}
+                Ok(()) => dialog.add_toast(adw::Toast::new(&tr(
+                    "The desktop still reports a different default for folders.",
+                ))),
+                Err(error) => dialog.add_toast(adw::Toast::new(&format!(
+                    "{} {}",
+                    tr("Could not set the default file manager."),
+                    glib::markup_escape_text(&error.to_string())
+                ))),
+            }
+        }
+        refresh_default_file_manager(&row, button, &desktop_id);
+    });
+    row
+}
+
+fn refresh_default_file_manager(row: &adw::ActionRow, button: &gtk::Button, desktop_id: &str) {
+    let registered = installed_file_manager(desktop_id).is_some();
+    let is_default = registered && is_default_file_manager(desktop_id);
+    button.set_sensitive(registered && !is_default);
+    row.set_subtitle(&if is_default {
+        tr("Refiled is the default for opening folders.")
+    } else if registered {
+        tr("Open folders from other applications in Refiled.")
+    } else {
+        tr("Install Refiled to make it available as a default.")
+    });
+}
+
+fn installed_file_manager(desktop_id: &str) -> Option<gio::AppInfo> {
+    gio::AppInfo::all()
+        .into_iter()
+        .find(|app| app.id().as_deref() == Some(desktop_id))
+}
+
+fn is_default_file_manager(desktop_id: &str) -> bool {
+    gio::AppInfo::default_for_type(FOLDER_TYPE, false)
+        .and_then(|app| app.id())
+        .as_deref()
+        == Some(desktop_id)
 }
 
 fn preference_state(window: &adw::ApplicationWindow, name: &str) -> gtk::PropertyExpression {

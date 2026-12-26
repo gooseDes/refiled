@@ -93,6 +93,8 @@ pub struct Data {
     pub material_seed: String,
     pub material_caelestia: bool,
     pub rounded_icons: bool,
+    pub tabs: Vec<String>,
+    pub active_tab: usize,
 }
 
 impl Default for Data {
@@ -112,6 +114,8 @@ impl Default for Data {
             material_seed: DEFAULT_MATERIAL_SEED.into(),
             material_caelestia: false,
             rounded_icons: false,
+            tabs: Vec::new(),
+            active_tab: 0,
         }
     }
 }

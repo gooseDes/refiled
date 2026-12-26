@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-type Result<T> = std::result::Result<T, Box<dyn Error>>;
+pub(super) type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Backend {
@@ -236,10 +236,7 @@ pub(super) fn formats(entry: &Entry) -> Vec<Format> {
         );
     } else if content.starts_with("audio/") && ffmpeg {
         formats.extend_from_slice(AUDIO);
-    } else if (content.starts_with("video/")
-        || matches!(extension.as_str(), "mkv" | "webm" | "mp4" | "avi" | "mov"))
-        && ffmpeg
-    {
+    } else if ffmpeg && is_video(&content, &extension) {
         formats.extend_from_slice(VIDEO);
         formats.extend_from_slice(FRAMES);
         formats.extend_from_slice(AUDIO);
@@ -262,6 +259,10 @@ pub(super) fn formats(entry: &Entry) -> Vec<Format> {
     };
     formats.retain(|format| format.extension != canonical || format.extension == "m4a");
     formats
+}
+
+pub(super) fn is_video(content: &str, extension: &str) -> bool {
+    content.starts_with("video/") || matches!(extension, "mkv" | "webm" | "mp4" | "avi" | "mov")
 }
 
 fn document_formats(extension: &str, formats: &mut Vec<Format>) {
@@ -487,21 +488,40 @@ fn args<'a>(flags: &[&'a str]) -> Vec<&'a OsStr> {
     flags.iter().copied().map(OsStr::new).collect()
 }
 
-async fn run(program: &str, args: &[&OsStr], cancel: &gio::Cancellable) -> Result<()> {
+pub(super) async fn run(program: &str, args: &[&OsStr], cancel: &gio::Cancellable) -> Result<()> {
     let path = glib::find_program_in_path(program)
         .ok_or_else(|| io::Error::other(format!("{} {}", tr("Converter unavailable:"), program)))?;
     run_program(&path, args, cancel).await
 }
 
 async fn run_program(program: &Path, args: &[&OsStr], cancel: &gio::Cancellable) -> Result<()> {
+    communicate(program, args, gio::SubprocessFlags::STDOUT_SILENCE, cancel).await?;
+    Ok(())
+}
+
+pub(super) async fn capture(
+    program: &str,
+    args: &[&OsStr],
+    cancel: &gio::Cancellable,
+) -> Result<glib::Bytes> {
+    let path = glib::find_program_in_path(program)
+        .ok_or_else(|| io::Error::other(format!("{} {}", tr("Converter unavailable:"), program)))?;
+    communicate(&path, args, gio::SubprocessFlags::STDOUT_PIPE, cancel)
+        .await?
+        .ok_or_else(|| io::Error::other(tr("The converter returned no data.")).into())
+}
+
+async fn communicate(
+    program: &Path,
+    args: &[&OsStr],
+    stdout: gio::SubprocessFlags,
+    cancel: &gio::Cancellable,
+) -> Result<Option<glib::Bytes>> {
     cancel.set_error_if_cancelled()?;
     let argv: Vec<_> = std::iter::once(program.as_os_str())
         .chain(args.iter().copied())
         .collect();
-    let process = gio::Subprocess::newv(
-        &argv,
-        gio::SubprocessFlags::STDOUT_SILENCE | gio::SubprocessFlags::STDERR_PIPE,
-    )?;
+    let process = gio::Subprocess::newv(&argv, stdout | gio::SubprocessFlags::STDERR_PIPE)?;
     let child = process.clone();
     let handler = cancel.connect_cancelled_local(move |_| child.force_exit());
     let result = process.communicate_future(None).await;
@@ -509,9 +529,9 @@ async fn run_program(program: &Path, args: &[&OsStr], cancel: &gio::Cancellable)
         cancel.disconnect_cancelled(handler);
     }
     cancel.set_error_if_cancelled()?;
-    let (_, stderr) = result?;
+    let (stdout, stderr) = result?;
     if process.is_successful() {
-        return Ok(());
+        return Ok(stdout);
     }
     let message = stderr.as_ref().map(|bytes| String::from_utf8_lossy(bytes));
     let detail = message
@@ -524,7 +544,7 @@ async fn run_program(program: &Path, args: &[&OsStr], cancel: &gio::Cancellable)
     .into())
 }
 
-async fn save_output(
+pub(super) async fn save_output(
     output: &Path,
     parent: &Path,
     stem: &OsStr,

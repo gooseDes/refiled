@@ -32,7 +32,7 @@ fn populate_date(row: &gtk::Box, label: &gtk::Label, date: Option<glib::DateTime
 }
 
 impl Window {
-    pub(super) fn show_properties(&self, file: gio::File) {
+    pub fn show_properties(&self, file: gio::File) {
         let Some(parent) = self.window.upgrade() else {
             return;
         };

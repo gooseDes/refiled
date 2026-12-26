@@ -26,7 +26,7 @@ Refiled then updates with the rest of your system when you run `sudo pacman -Syu
 For a one-time installation, download the Arch package from [GitHub Releases](https://github.com/gooseDes/refiled/releases/latest) and use its filename.
 
 ```sh
-sudo pacman -U ./refiled-bin-0.4.0-1-x86_64.pkg.tar.zst
+sudo pacman -U ./refiled-bin-0.6.0-1-x86_64.pkg.tar.zst
 ```
 
 **Debian 13 (amd64)**
@@ -34,7 +34,7 @@ sudo pacman -U ./refiled-bin-0.4.0-1-x86_64.pkg.tar.zst
 Download the `.deb` from [GitHub Releases](https://github.com/gooseDes/refiled/releases/latest) and use its filename.
 
 ```sh
-sudo apt install ./refiled_0.4.0-1_amd64.deb
+sudo apt install ./refiled_0.6.0-1_amd64.deb
 ```
 
 Launch **Refiled** from the application menu, or run `refiled /path/to/folder`.
@@ -114,9 +114,12 @@ The project uses GTK 4.12+, libadwaita 1.5+, and GLib/GIO 2.72+. On another dist
 | Use the file clipboard | Ctrl+C copies, Ctrl+X marks items to move, and Ctrl+V pastes into the open folder. |
 | Use folder commands | Right-click the background to create a file or folder, open a terminal, paste, or show properties. |
 | Open another window | Press Ctrl+N to open the current folder in a new window. Right-click a folder, archive, or sidebar location to open that location in a new window. |
+| Use tabs | Press Ctrl+T or use the plus button to open a tab. Ctrl+Tab switches tabs and Ctrl+W closes one. Refiled restores the tabs and selected location of the last window you closed. |
+| Set Refiled as the default | In **Settings → General → Files and Folders**, choose **Set as Default**. Applications that use the standard FileManager1 interface can also ask Refiled to open a folder and select a file. |
 | Manage sidebar locations | Right-click a bookmark, drive, or device for opening options and properties. The Trash menu also offers **Empty Trash…**. |
 | Keep notes | Right-click the canvas background to create a note. Double-click a note to edit it. |
 | Convert a local file | Right-click a supported file and choose **Convert To…**. Refiled saves the result beside the source with a unique name. |
+| Compress an image or video | Right-click a local image or video and choose **Compress to Size…**. Enter a maximum size in MB. Refiled uses an available FFmpeg hardware encoder and saves a copy beside the source if it meets the limit. |
 | Inspect a folder | Click for a scrollable preview, double-click to enter, or press Esc to dismiss the preview. Drag an item from the preview to move it up into the current folder. |
 | Browse an archive | Double-click a local archive to browse its contents. Refiled reads the archive listing first and decompresses the selected items when you open or copy them. |
 | Extract an archive | Right-click a local archive and choose **Extract Here** or **Extract To…**. Files already at the destination keep their names. When extracting beside an archive on the canvas, the new items appear around it. |
@@ -132,6 +135,7 @@ The project uses GTK 4.12+, libadwaita 1.5+, and GLib/GIO 2.72+. On another dist
 | Search | Ctrl+F searches the current folder and its descendants. Ctrl+Shift+F searches the device and mounted drives. |
 | Speed up global search | Enable **Index Local File Names** under **Settings → Search**. Refiled builds a local cache of file names in the background and searches removable or remote drives on demand. |
 | Rename or move to Trash | Press F2 to rename a selected item or Delete to move the selection to Trash. |
+| Rename several items | Select items in one local folder and press F2 or choose **Rename Selected…**. Preview text replacements or numbered names before applying them. Ctrl+Z undoes the batch. |
 | Create a file or folder | Ctrl+Alt+N creates a file and Ctrl+Shift+N creates a folder. Enter confirms the name and Esc closes the dialog. |
 | Navigate and inspect | Alt+Left and Alt+Right navigate history, Alt+Up goes to the parent folder, F5 or Ctrl+R refreshes, Alt+Enter opens Properties, and Ctrl+Shift+T opens a terminal. |
 | Find hidden items or bookmark a folder | Ctrl+H toggles hidden items. Ctrl+D adds the current folder to the shared GTK bookmarks. You can also drag a folder onto **Bookmarks**. |

@@ -1,5 +1,6 @@
 use super::{
     Window, archive,
+    compression::Media,
     conversion::{self, Format},
     kde_connect::Device,
     notes::NoteRequest,
@@ -20,6 +21,7 @@ enum Command {
     Properties(gio::File),
     Open(Entry),
     OpenInNewWindow(Entry),
+    OpenInNewTab(gio::File),
     Place(PlaceTarget, PlaceAction),
     RemoveBookmark(gio::File),
     OpenWith(gio::File),
@@ -27,10 +29,12 @@ enum Command {
     Trash(Vec<gio::File>),
     EmptyTrash,
     Rename(gio::File),
+    BatchRename(Vec<gio::File>),
     Restore(Entry),
     Submenu(Vec<(String, Command)>),
     Share(Device, Vec<gio::File>),
     Convert(gio::File, Format),
+    Compress(Entry, Media),
     Extract {
         file: gio::File,
         canvas: bool,
@@ -50,6 +54,7 @@ impl Command {
             Self::Properties(file) => state.show_properties(file.clone()),
             Self::Open(entry) => state.open_entry(entry),
             Self::OpenInNewWindow(entry) => state.open_entry_in_new_window(entry),
+            Self::OpenInNewTab(file) => state.open_in_new_tab(file.clone()),
             Self::Place(target, action) => match target {
                 PlaceTarget::Location { file, .. } => {
                     state.perform_place_action(file.clone(), *action)
@@ -63,8 +68,10 @@ impl Command {
             Self::Trash(files) => state.enqueue(Job::Trash(files.clone())),
             Self::EmptyTrash => state.confirm_empty_trash(),
             Self::Rename(file) => state.rename_item(file.clone()),
+            Self::BatchRename(files) => state.batch_rename_dialog(files.clone()),
             Self::Restore(entry) => state.restore(entry),
             Self::Convert(file, format) => state.enqueue(Job::Convert(file.clone(), *format)),
+            Self::Compress(entry, media) => state.compression_dialog(entry, *media),
             Self::Extract {
                 file,
                 canvas,
@@ -213,6 +220,9 @@ impl Window {
                     Command::OpenInNewWindow(entry.clone()),
                 ));
             }
+            if entry.is_folder() {
+                open.push((tr("Open in New Tab"), Command::OpenInNewTab(file.clone())));
+            }
             if !entry.is_folder() {
                 open.push((tr("Open With…"), Command::OpenWith(file.clone())));
             }
@@ -249,6 +259,12 @@ impl Window {
                     ),
                 ));
             }
+            if !archived && let Some(media) = Media::for_entry(entry) {
+                open.push((
+                    tr("Compress to Size…"),
+                    Command::Compress(entry.clone(), media),
+                ));
+            }
             let files = self.context_files(entry, canvas);
             if !archived
                 && entry.info.file_type() == gio::FileType::Regular
@@ -272,6 +288,9 @@ impl Window {
             sections.push(open);
             let mut actions = vec![(tr("Copy"), Command::Clipboard(files.clone(), false))];
             if !archived {
+                if self.batch_rename_parent(&files).is_some() {
+                    actions.push((tr("Rename Selected…"), Command::BatchRename(files.clone())));
+                }
                 actions.insert(0, (tr("Cut"), Command::Clipboard(files, true)));
                 actions.push((tr("Rename…"), Command::Rename(file.clone())));
             }
@@ -318,6 +337,7 @@ impl Window {
             }
         }
         sections.push(vec![
+            (tr("Open in New Tab"), Command::OpenInNewTab(folder.clone())),
             (
                 tr("Open in New Window"),
                 Command::Place(

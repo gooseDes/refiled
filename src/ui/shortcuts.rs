@@ -47,11 +47,24 @@ impl Window {
                 (gdk::Key::d, mods) if mods == primary && !editing => Some("bookmark"),
                 (gdk::Key::z, mods) if mods == primary && !editing => Some("undo"),
                 (gdk::Key::n, mods) if mods == primary && !editing => Some("new-window"),
+                (gdk::Key::t, mods) if mods == primary => Some("new-tab"),
                 _ => None,
             };
             if let Some(action) = action.and_then(|name| window.lookup_action(name)) {
                 state.clear_typeahead();
                 action.activate(None);
+                return glib::Propagation::Stop;
+            }
+            let tab_action: Option<fn(&Window)> = match (key, modifiers) {
+                (gdk::Key::w, mods) if mods == primary => Some(Window::close_current_tab),
+                (gdk::Key::Tab, mods) if mods == primary => Some(|state| state.cycle_tab(true)),
+                (gdk::Key::Tab | gdk::Key::ISO_Left_Tab, mods) if mods == primary | shift => {
+                    Some(|state| state.cycle_tab(false))
+                }
+                _ => None,
+            };
+            if let Some(action) = tab_action {
+                action(&state);
                 return glib::Propagation::Stop;
             }
             if editing || state.search.scope.get().is_some() {
@@ -104,8 +117,10 @@ impl Window {
                 }
                 (gdk::Key::v, mods) if mods == primary => state.paste_files(),
                 (gdk::Key::F2, mods) if mods.is_empty() => {
-                    if let [file] = state.selected_files(canvas).as_slice() {
-                        state.rename_item(file.clone());
+                    match state.selected_files(canvas).as_slice() {
+                        [file] => state.rename_item(file.clone()),
+                        files if !files.is_empty() => state.batch_rename_dialog(files.to_vec()),
+                        _ => {}
                     }
                 }
                 (gdk::Key::Delete | gdk::Key::KP_Delete, mods) if mods.is_empty() => {
@@ -171,6 +186,7 @@ fn shortcut_key(display: &gdk::Display, key: gdk::Key, code: u32) -> gdk::Key {
 
     // Linux GDK/XKB hardware codes, for a keymap that has no Latin group.
     match code {
+        25 => gdk::Key::w,
         27 => gdk::Key::r,
         28 => gdk::Key::t,
         38 => gdk::Key::a,

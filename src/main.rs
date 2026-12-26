@@ -1,3 +1,4 @@
+mod file_manager_service;
 mod files;
 mod physics;
 mod search_index;
@@ -25,6 +26,7 @@ fn main() -> glib::ExitCode {
         .flags(gio::ApplicationFlags::HANDLES_OPEN | gio::ApplicationFlags::HANDLES_COMMAND_LINE)
         .build();
     let session = Rc::new(ui::Session::default());
+    file_manager_service::setup(&app, &session);
     let open_session = session.clone();
     app.connect_open(move |app, files, _| {
         browse(app, &open_session, files, false);
@@ -34,7 +36,7 @@ fn main() -> glib::ExitCode {
         if let Some(window) = app.active_window() {
             window.present();
         } else {
-            ui::Window::open_at(app, &activate_session, home());
+            ui::Window::restore_tabs(app, &activate_session);
         }
     });
     for (long, short, description) in [
@@ -61,6 +63,14 @@ fn main() -> glib::ExitCode {
         );
     }
     app.set_option_context_parameter_string(Some("[LOCATION…]"));
+    app.add_main_option(
+        "file-manager-service",
+        glib::Char::from(0),
+        glib::OptionFlags::HIDDEN,
+        glib::OptionArg::None,
+        "",
+        None,
+    );
     app.connect_handle_local_options(|_, options| {
         if options.contains("version") {
             println!("Refiled {}", env!("CARGO_PKG_VERSION"));
@@ -71,6 +81,11 @@ fn main() -> glib::ExitCode {
     });
     app.connect_command_line(move |app, command| {
         let options = command.options_dict();
+        if options.contains("file-manager-service") {
+            let hold = app.hold();
+            glib::timeout_add_local_once(std::time::Duration::from_secs(10), move || drop(hold));
+            return glib::ExitCode::SUCCESS;
+        }
         let new_window = options.contains("new-window");
         let select = options.contains("select");
         let files: Vec<_> = command
@@ -86,7 +101,7 @@ fn main() -> glib::ExitCode {
                     &tr("--quit cannot be combined with locations or window options."),
                 );
             }
-            for window in app.windows() {
+            for window in app.windows().into_iter().rev() {
                 window.close();
             }
             if !app.windows().is_empty() {
@@ -149,6 +164,8 @@ fn browse(
                 action.activate(Some(&file.uri().as_str().to_variant()));
             }
             window.present();
+        } else if index == 0 && !new_window {
+            ui::Window::restore_tabs_at(app, session, file.clone());
         } else {
             ui::Window::open_at(app, session, file.clone());
         }
@@ -182,6 +199,8 @@ fn select_files(
                 action.activate(Some(&uris.to_variant()));
             }
             window.present();
+        } else if index == 0 && !new_window {
+            ui::Window::restore_tabs_at(app, session, parent).select_items(files);
         } else {
             ui::Window::open_at(app, session, parent).select_items(files);
         }
