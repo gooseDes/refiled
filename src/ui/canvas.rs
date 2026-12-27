@@ -17,10 +17,18 @@ use gettextrs::gettext as tr;
 use gtk::{gdk, gio, glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     rc::{Rc, Weak},
     time::Instant,
 };
+
+mod extras;
+mod flight;
+mod placement;
+
+use flight::Flight;
+
+type DragPositions = BTreeMap<String, Point>;
 
 const TILE_WIDTH: f64 = 104.0;
 const TILE_HEIGHT: f64 = 82.0;
@@ -30,144 +38,6 @@ fn tile_size(zoom: f64) -> Point {
         ((TILE_WIDTH - 8.0) * zoom).max(16.0),
         ((TILE_HEIGHT - 8.0) * zoom).max(16.0),
     )
-}
-
-fn free_tile_positions(layout: &Layout, center: Point) -> impl Iterator<Item = Point> + use<> {
-    let width = TILE_WIDTH.max(16.0 / layout.zoom);
-    let height = TILE_HEIGHT.max(16.0 / layout.zoom);
-    let step = Point::new(width + 12.0, height + 12.0);
-    let mut blocked = HashSet::new();
-    let mut reserve = |position: Point, occupied_width: f64, occupied_height: f64| {
-        let offset = position.minus(center);
-        let half_width = (width + occupied_width) / 2.0 + 6.0;
-        let half_height = (height + occupied_height) / 2.0 + 6.0;
-        let left = ((offset.x - half_width) / step.x).ceil() as i32;
-        let right = ((offset.x + half_width) / step.x).floor() as i32;
-        let top = ((offset.y - half_height) / step.y).ceil() as i32;
-        let bottom = ((offset.y + half_height) / step.y).floor() as i32;
-        for column in left..=right {
-            for row in top..=bottom {
-                blocked.insert((column, row));
-            }
-        }
-    };
-    for position in layout.positions.values() {
-        reserve(*position, width, height);
-    }
-    for note in &layout.notes {
-        reserve(
-            note.position
-                .plus(Point::new(NOTE_WIDTH / 2.0, NOTE_HEIGHT / 2.0)),
-            NOTE_WIDTH,
-            NOTE_HEIGHT,
-        );
-    }
-    std::iter::once((0, 0))
-        .chain((1_i32..).flat_map(|ring| {
-            (0..ring).chain(-ring..0).flat_map(move |offset| {
-                [
-                    (ring, offset),
-                    (-offset, ring),
-                    (-ring, -offset),
-                    (offset, -ring),
-                ]
-            })
-        }))
-        .filter(move |cell| !blocked.contains(cell))
-        .map(move |(x, y)| center.plus(Point::new(f64::from(x) * step.x, f64::from(y) * step.y)))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::storage::Note;
-
-    #[test]
-    fn extracted_tiles_avoid_files_notes_and_each_other() {
-        let center = Point::new(-24.0, 18.0);
-        let obstacle = Point::new(125.0, 42.0);
-        let note = Point::new(-140.0, 83.0);
-        let layout = Layout {
-            positions: BTreeMap::from([("archive".into(), center), ("existing".into(), obstacle)]),
-            notes: vec![Note {
-                id: "note".into(),
-                position: note,
-                text: "Keep clear".into(),
-            }],
-            ..Layout::default()
-        };
-        let mut occupied = vec![center, obstacle];
-        for point in free_tile_positions(&layout, center).take(80) {
-            assert!(occupied.iter().all(|other| {
-                (point.x - other.x).abs() >= TILE_WIDTH || (point.y - other.y).abs() >= TILE_HEIGHT
-            }));
-            assert!(
-                point.x + TILE_WIDTH / 2.0 <= note.x
-                    || point.x - TILE_WIDTH / 2.0 >= note.x + NOTE_WIDTH
-                    || point.y + TILE_HEIGHT / 2.0 <= note.y
-                    || point.y - TILE_HEIGHT / 2.0 >= note.y + NOTE_HEIGHT
-            );
-            occupied.push(point);
-        }
-    }
-}
-
-impl Window {
-    pub(super) fn place_files_near(
-        &self,
-        folder: &gio::File,
-        anchor: Point,
-        files: Vec<gio::File>,
-    ) {
-        let place = |layout: &mut Layout, viewport: Option<Point>| {
-            let mut positions = free_tile_positions(layout, anchor);
-            let mut nearby: Vec<_> = positions.by_ref().take(files.len()).collect();
-            if let Some(viewport) = viewport {
-                let fits = |position: Point| {
-                    let p = layout.screen(position);
-                    let half_width = (TILE_WIDTH * layout.zoom).max(16.0) / 2.0;
-                    let half_height = (TILE_HEIGHT * layout.zoom).max(16.0) / 2.0;
-                    p.x >= half_width
-                        && p.y >= half_height
-                        && p.x <= viewport.x - half_width
-                        && p.y <= viewport.y - half_height
-                };
-                if fits(anchor) && nearby.iter().any(|&position| !fits(position)) {
-                    // Prefer visible spaces nearby when the archive is at the edge of the canvas.
-                    nearby.extend(positions.take(24));
-                    nearby.sort_by_key(|&position| !fits(position));
-                }
-            }
-            layout.positions.extend(
-                files
-                    .into_iter()
-                    .zip(nearby)
-                    .map(|(file, position)| (file.uri().to_string(), position)),
-            );
-        };
-        if self.current().equal(folder) {
-            // A listing started before copying finished may still be missing some of the files.
-            self.cancel_reload();
-            place(
-                &mut self.layout.borrow_mut(),
-                Some(Point::new(
-                    f64::from(self.canvas.root.width()),
-                    f64::from(self.canvas.root.height()),
-                )),
-            );
-            self.schedule_save();
-        } else {
-            place(
-                self.data
-                    .borrow_mut()
-                    .folders
-                    .entry(folder.uri().to_string())
-                    .or_default(),
-                None,
-            );
-            self.schedule_data_save();
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -188,6 +58,11 @@ pub struct Canvas {
     nodes: RefCell<BTreeMap<String, CanvasItem>>,
     preview_jobs: Cell<usize>,
     pub selected: RefCell<BTreeSet<String>>,
+    guides: Cell<[Option<f64>; 2]>,
+    zone_drag: Cell<bool>,
+    stack_motion: RefCell<Option<adw::SpringAnimation>>,
+    offsets: RefCell<DragPositions>,
+    offset_scale: Cell<f64>,
     gesture: RefCell<Option<Motion>>,
     pointer: Cell<Point>,
     drag_origin: Cell<Point>,
@@ -220,19 +95,12 @@ enum Thumbnail {
     Ready(gtk::gdk_pixbuf::Pixbuf),
 }
 
-struct Flight {
-    anchor: String,
-    original: Vec<(String, Point)>,
-    velocity: Point,
-    time: Instant,
-}
-
 enum Motion {
     Pan(Point),
     Select,
     Items {
         anchor: String,
-        original: Vec<(String, Point)>,
+        original: DragPositions,
     },
 }
 
@@ -278,6 +146,11 @@ impl Canvas {
             nodes: RefCell::new(BTreeMap::new()),
             preview_jobs: Cell::new(0),
             selected: RefCell::new(BTreeSet::new()),
+            guides: Cell::default(),
+            zone_drag: Cell::default(),
+            stack_motion: RefCell::default(),
+            offsets: RefCell::default(),
+            offset_scale: Cell::default(),
             gesture: RefCell::new(None),
             pointer: Cell::new(Point::default()),
             drag_origin: Cell::new(Point::default()),
@@ -325,6 +198,7 @@ impl Canvas {
                 x += step;
             }
             let _ = cr.fill();
+            state.decorations(cr, &layout, width.into(), height.into(), color);
         });
         let state = weak.clone();
         self.backdrop.connect_resize(move |_, _, _| {
@@ -674,6 +548,7 @@ impl Canvas {
         let width = f64::from(self.root.width());
         let height = f64::from(self.root.height());
         self.notes.draw(layout, width, height);
+        let state = window.upgrade();
         let selected = self.selected.borrow();
         let lifted = self.lifted.borrow();
         let Point {
@@ -682,17 +557,38 @@ impl Canvas {
         } = tile_size(layout.zoom);
         for (uri, item) in self.nodes.borrow().iter() {
             let widget = &item.widget;
+            super::organize::mark(
+                widget,
+                state
+                    .as_ref()
+                    .and_then(|s| s.data.borrow().tags.get(uri).copied()),
+            );
             let Some(point) = layout.positions.get(uri) else {
                 widget.set_visible(false);
                 continue;
             };
-            let p = layout.screen(*point);
+            let offset = self.offsets.borrow().get(uri).copied().unwrap_or_default();
+            let p = layout.screen(point.plus(offset.scale(self.offset_scale.get())));
             let visible = p.x >= -tile_width
                 && p.x < width + tile_width
                 && p.y >= -tile_height
                 && p.y < height + tile_height;
             widget.set_visible(visible);
             if visible {
+                let stack = layout.stacks.iter().find(|g| g.iter().any(|id| id == uri));
+                if let Some(group) = stack {
+                    widget.add_css_class("stacked");
+                    item.label
+                        .set_label(&format!("{} {}", group.len(), tr("items")));
+                } else if widget.has_css_class("stacked") {
+                    widget.remove_css_class("stacked");
+                    item.label.set_label(&item.entry.name());
+                }
+                if layout.pins.contains(uri) {
+                    widget.add_css_class("pinned");
+                } else {
+                    widget.remove_css_class("pinned");
+                }
                 let icon = &item.icon;
                 let size = (44.0 * layout.zoom).max(9.0) as i32;
                 item.label.set_visible(layout.zoom >= 0.52);
@@ -996,12 +892,10 @@ impl Window {
         }
     }
 
-    fn set_lift(&self, group: Option<&[(String, Point)]>) {
+    fn set_lift(&self, group: Option<&DragPositions>) {
         motion::cancel(&self.canvas.lift_motion);
         let to = if let Some(group) = group {
-            self.canvas
-                .lifted
-                .replace(group.iter().map(|(uri, _)| uri.clone()).collect());
+            self.canvas.lifted.replace(group.keys().cloned().collect());
             1.0
         } else {
             0.0
@@ -1041,6 +935,12 @@ impl Window {
             .positions
             .values()
             .flat_map(|point| [point.minus(tile_radius), point.plus(tile_radius)])
+            .chain(
+                layout
+                    .zones
+                    .iter()
+                    .flat_map(|zone| [zone.start, zone.start.plus(zone.size)]),
+            )
             .chain(layout.notes.iter().flat_map(|note| {
                 [
                     note.position,
@@ -1089,6 +989,16 @@ impl Window {
             return;
         }
         let clicked = self.canvas_item_at(start);
+        self.canvas
+            .zone_drag
+            .set(clicked.is_none() && modifiers.contains(gdk::ModifierType::SHIFT_MASK));
+        if clicked
+            .as_ref()
+            .is_some_and(|uri| self.layout.borrow().pins.contains(uri))
+        {
+            self.canvas.gesture.take();
+            return;
+        }
         if clicked.is_some()
             && modifiers.contains(gdk::ModifierType::CONTROL_MASK)
             && !self.in_archive()
@@ -1100,7 +1010,7 @@ impl Window {
         if let Some(flight) = self.canvas.flight.borrow().as_ref()
             && clicked
                 .as_ref()
-                .is_some_and(|uri| flight.original.iter().any(|(member, _)| member == uri))
+                .is_some_and(|uri| flight.original.contains_key(uri))
         {
             self.canvas.stopped_click.set(true);
         }
@@ -1112,13 +1022,19 @@ impl Window {
         let layout = self.layout.borrow();
         let motion = if let Some(anchor) = clicked {
             let selection = self.canvas.selected.borrow();
-            let original = if selection.contains(&anchor) {
-                selection
+            let original = if let Some(group) = layout.stacks.iter().find(|g| g.contains(&anchor)) {
+                group
                     .iter()
                     .filter_map(|uri| layout.positions.get(uri).map(|p| (uri.clone(), *p)))
                     .collect()
+            } else if selection.contains(&anchor) {
+                selection
+                    .iter()
+                    .filter(|uri| !layout.pins.contains(*uri))
+                    .filter_map(|uri| layout.positions.get(uri).map(|p| (uri.clone(), *p)))
+                    .collect()
             } else {
-                vec![(anchor.clone(), layout.positions[&anchor])]
+                DragPositions::from([(anchor.clone(), layout.positions[&anchor])])
             };
             Motion::Items { anchor, original }
         } else {
@@ -1163,6 +1079,14 @@ impl Window {
             Some(Motion::Pan(camera)) => layout.camera = camera.plus(offset),
             Some(Motion::Items { anchor, original }) => {
                 let delta = offset.scale(layout.zoom.recip());
+                let delta = if self.feature("snap") && !returning && !bookmarking {
+                    let (delta, lines) = extras::snap(&layout, anchor, original, delta);
+                    self.canvas.guides.set(lines);
+                    delta
+                } else {
+                    self.canvas.guides.set([None, None]);
+                    delta
+                };
                 for (uri, p) in original {
                     layout.positions.insert(uri.clone(), p.plus(delta));
                 }
@@ -1221,6 +1145,22 @@ impl Window {
         self.canvas.rubber_presence.show(&self.canvas.root, false);
         self.set_lift(None);
         let gesture = self.canvas.gesture.take();
+        self.canvas.guides.set([None, None]);
+        self.canvas.backdrop.queue_draw();
+        if self.canvas.zone_drag.replace(false)
+            && matches!(gesture, Some(Motion::Select))
+            && offset.x.abs() > 45.
+            && offset.y.abs() > 35.
+        {
+            let layout = self.layout.borrow();
+            let start = layout.world(start.plus(Point::new(offset.x.min(0.), offset.y.min(0.))));
+            let size = Point::new(offset.x.abs(), offset.y.abs()).scale(layout.zoom.recip());
+            drop(layout);
+            self.canvas.selected.borrow_mut().clear();
+            self.draw_canvas();
+            self.edit_zone(start, size, None);
+            return;
+        }
         self.canvas.target.take();
         self.set_return_highlight(false);
         self.set_bookmark_highlight(false);
@@ -1239,8 +1179,8 @@ impl Window {
                 }
             } else if self.over_canvas_drop(&self.panel, end) {
                 let items: Vec<_> = original
-                    .iter()
-                    .filter_map(|(uri, _)| {
+                    .keys()
+                    .filter_map(|uri| {
                         let entry = self.canvas.entry(uri)?;
                         let world = *self.layout.borrow().positions.get(uri)?;
                         Some((entry, self.canvas_pose_at(world)))
@@ -1306,188 +1246,6 @@ impl Window {
         }
     }
 
-    fn record_drag(&self, offset: Point) {
-        let now = Instant::now();
-        let mut samples = self.canvas.samples.borrow_mut();
-        while samples
-            .front()
-            .is_some_and(|(time, _)| now.duration_since(*time).as_millis() > 105)
-        {
-            samples.pop_front();
-        }
-        samples.push_back((now, offset));
-    }
-
-    fn throw_velocity(&self) -> Point {
-        let samples = self.canvas.samples.borrow();
-        let (Some((start, first)), Some((end, last))) = (samples.front(), samples.back()) else {
-            return Point::default();
-        };
-        let elapsed = end.duration_since(*start).as_secs_f64();
-        if elapsed <= 0.004 || end.elapsed().as_millis() > 90 {
-            return Point::default();
-        }
-        let delta = last.minus(*first);
-        let velocity = delta.scale(elapsed.recip());
-        if velocity.length() < physics::THROW_SPEED {
-            Point::default()
-        } else {
-            velocity.scale((2800.0 / velocity.length()).min(1.0))
-        }
-    }
-
-    fn hit(
-        &self,
-        layout: &Layout,
-        anchor: &str,
-        group: &[(String, Point)],
-        delta: Point,
-    ) -> Option<(String, f64)> {
-        let center = layout.positions.get(anchor)?;
-        let nodes = self.canvas.nodes.borrow();
-        let members: HashSet<_> = group.iter().map(|(member, _)| member.as_str()).collect();
-        let candidates = nodes.iter().filter_map(|(uri, item)| {
-            if !item.entry.is_folder() || members.contains(uri.as_str()) {
-                return None;
-            }
-            layout
-                .positions
-                .get(uri)
-                .map(|point| (uri.as_str(), *point))
-        });
-        physics::first_contact(*center, delta, candidates)
-            .map(|(uri, fraction)| (uri.to_string(), fraction))
-    }
-
-    pub(super) fn stop_flight(&self) {
-        if let Some(tick) = self.canvas.flight_tick.take() {
-            tick.remove();
-        }
-        if self.canvas.flight.take().is_some() {
-            self.canvas.target.take();
-            self.draw_canvas();
-            self.schedule_save();
-        }
-    }
-
-    fn start_flight(&self, anchor: String, original: Vec<(String, Point)>, velocity: Point) {
-        let layout = self.layout.borrow();
-        let path = physics::stopping_distance(velocity, physics::STOP_SPEED / layout.zoom);
-        if !motion::enabled(&self.canvas.root) {
-            let hit = self.hit(&layout, &anchor, &original, path);
-            drop(layout);
-            let mut layout = self.layout.borrow_mut();
-            let travel = hit
-                .as_ref()
-                .map_or(path, |(_, contact)| path.scale(*contact));
-            for (uri, _) in &original {
-                if let Some(point) = layout.positions.get_mut(uri) {
-                    *point = point.plus(travel);
-                }
-            }
-            drop(layout);
-            if let Some((uri, _)) = hit
-                && let Some(target) = self.canvas.entry(&uri)
-            {
-                self.move_group(&original, &target);
-            }
-            return;
-        }
-        self.canvas.target.replace(
-            self.hit(&layout, &anchor, &original, path)
-                .map(|(uri, _)| uri),
-        );
-        drop(layout);
-        self.canvas.flight.replace(Some(Flight {
-            anchor,
-            original,
-            velocity,
-            time: Instant::now(),
-        }));
-        let weak = self.weak.clone();
-        let tick = self.canvas.root.add_tick_callback(move |_, _| {
-            if let Some(state) = weak.upgrade() {
-                state.step_flight()
-            } else {
-                glib::ControlFlow::Break
-            }
-        });
-        self.canvas.flight_tick.replace(Some(tick));
-    }
-
-    fn step_flight(&self) -> glib::ControlFlow {
-        let Some(mut flight) = self.canvas.flight.take() else {
-            return glib::ControlFlow::Break;
-        };
-        let now = Instant::now();
-        let elapsed = now.duration_since(flight.time).as_secs_f64().min(0.06);
-        let mut layout = self.layout.borrow_mut();
-        let cutoff = physics::STOP_SPEED / layout.zoom;
-        let total = physics::stopping_distance(flight.velocity, cutoff);
-        let (mut delta, velocity) = physics::coast(flight.velocity, elapsed);
-        let terminal = delta.length() >= total.length();
-        if terminal {
-            delta = total;
-        }
-        let hit = self.hit(&layout, &flight.anchor, &flight.original, delta);
-        if let Some((_, fraction)) = &hit {
-            delta = delta.scale(*fraction);
-        }
-        for (uri, _) in &flight.original {
-            if let Some(point) = layout.positions.get_mut(uri) {
-                *point = point.plus(delta);
-            }
-        }
-        if terminal || hit.is_some() {
-            self.canvas.flight_tick.take();
-            self.canvas.target.take();
-            drop(layout);
-            if let Some((uri, _)) = hit
-                && let Some(target) = self.canvas.entry(&uri)
-            {
-                self.move_group(&flight.original, &target);
-            }
-            self.draw_canvas();
-            self.schedule_save();
-            glib::ControlFlow::Break
-        } else {
-            flight.velocity = velocity;
-            flight.time = now;
-            self.canvas.target.replace(
-                self.hit(
-                    &layout,
-                    &flight.anchor,
-                    &flight.original,
-                    physics::stopping_distance(velocity, cutoff),
-                )
-                .map(|(uri, _)| uri),
-            );
-            drop(layout);
-            self.canvas.flight.replace(Some(flight));
-            self.draw_canvas();
-            glib::ControlFlow::Continue
-        }
-    }
-
-    fn move_group(&self, original: &[(String, Point)], target: &Entry) {
-        let changes: Vec<_> = original
-            .iter()
-            .filter_map(|(uri, point)| {
-                let entry = self.canvas.entry(uri)?;
-                let movement = Move::into(&entry.file, &target.file)?;
-                Some(Change {
-                    movement,
-                    from_position: Some(*point),
-                    to_position: None,
-                    visual: Some((entry, None)),
-                })
-            })
-            .collect();
-        if !changes.is_empty() {
-            self.enqueue(Job::Move(changes));
-        }
-    }
-
     fn click_canvas(&self, screen: Point, count: i32, modifiers: gdk::ModifierType) {
         if self.canvas.stopped_click.replace(false) {
             return;
@@ -1512,6 +1270,9 @@ impl Window {
         } else {
             self.canvas.selected.borrow_mut().clear();
             if let Some(uri) = item {
+                if count == 1 && self.expand_stack(&uri) {
+                    return;
+                }
                 self.canvas.selected.borrow_mut().insert(uri.clone());
                 if let Some(entry) = self.canvas.entry(&uri) {
                     if count == 2 {

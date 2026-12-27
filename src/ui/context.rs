@@ -16,6 +16,12 @@ enum Command {
     NewNote(Point),
     EditNote(String),
     DeleteNote(String),
+    Stack(Vec<gio::File>),
+    Pin(Vec<gio::File>, bool),
+    Zone(Point, Point, Option<usize>),
+    DeleteZone(usize),
+    Tag(Vec<gio::File>, Option<u8>),
+    Pocket(Vec<gio::File>),
     Paste,
     Terminal,
     Properties(gio::File),
@@ -49,6 +55,18 @@ impl Command {
             Self::NewNote(position) => state.note_dialog(NoteRequest::Create(*position)),
             Self::EditNote(id) => state.note_dialog(NoteRequest::Edit(id.clone())),
             Self::DeleteNote(id) => state.delete_note(id),
+            Self::Stack(files) => state.stack_files(files),
+            Self::Pin(files, pin) => state.pin(files, *pin),
+            Self::Zone(point, size, index) => state.edit_zone(*point, *size, *index),
+            Self::DeleteZone(i) => {
+                if *i < state.layout.borrow().zones.len() {
+                    state.layout.borrow_mut().zones.remove(*i);
+                    state.draw_canvas();
+                    state.schedule_save();
+                }
+            }
+            Self::Tag(files, color) => state.set_tag(files, *color),
+            Self::Pocket(files) => state.collect_files(files),
             Self::Paste => state.paste_files(),
             Self::Terminal => state.open_terminal(),
             Self::Properties(file) => state.show_properties(file.clone()),
@@ -288,6 +306,37 @@ impl Window {
             sections.push(open);
             let mut actions = vec![(tr("Copy"), Command::Clipboard(files.clone(), false))];
             if !archived {
+                if canvas {
+                    let layout = self.layout.borrow();
+                    let pinned = layout.pins.contains(file.uri().as_str());
+                    if !layout
+                        .stacks
+                        .iter()
+                        .any(|g| g.iter().any(|s| s == file.uri().as_str()))
+                    {
+                        actions.push((
+                            if pinned {
+                                tr("Unpin")
+                            } else {
+                                tr("Pin in Place")
+                            },
+                            Command::Pin(files.clone(), !pinned),
+                        ));
+                        if files.len() > 1 && !pinned {
+                            actions.push((tr("Stack Selected"), Command::Stack(files.clone())));
+                        }
+                    }
+                }
+                let mut tags: Vec<_> = super::organize::colors()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, label)| (label, Command::Tag(files.clone(), Some(i as u8))))
+                    .collect();
+                tags.push((tr("Remove Tag"), Command::Tag(files.clone(), None)));
+                actions.push((tr("Color Tag"), Command::Submenu(tags)));
+                if self.feature("pocket") {
+                    actions.push((tr("Add to Pocket"), Command::Pocket(files.clone())));
+                }
                 if self.batch_rename_parent(&files).is_some() {
                     actions.push((tr("Rename Selected…"), Command::BatchRename(files.clone())));
                 }
@@ -319,6 +368,29 @@ impl Window {
             ]);
         }
         if let Some(position) = canvas {
+            if let Some((i, zone)) =
+                self.layout
+                    .borrow()
+                    .zones
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, z)| {
+                        let p = position.minus(z.start);
+                        p.x >= 0. && p.y >= 0. && p.x <= z.size.x && p.y <= z.size.y
+                    })
+            {
+                create.push((
+                    tr("Edit Zone…"),
+                    Command::Zone(zone.start, zone.size, Some(i)),
+                ));
+                create.push((tr("Remove Zone"), Command::DeleteZone(i)));
+            } else {
+                create.push((
+                    tr("New Color Zone…"),
+                    Command::Zone(position, Point::new(350., 240.), None),
+                ));
+            }
             create.push((tr("New Note…"), Command::NewNote(position)));
         }
         if !create.is_empty() {
@@ -380,7 +452,11 @@ impl Window {
             .vhomogeneous(false)
             .interpolate_size(true)
             .build();
-        pages.add_named(&content, Some("commands"));
+        let commands = self.scroller(&content);
+        commands.set_propagate_natural_width(true);
+        commands.set_propagate_natural_height(true);
+        commands.set_max_content_height(520);
+        pages.add_named(&commands, Some("commands"));
         let popover = gtk::Popover::builder()
             .has_arrow(false)
             .child(&pages)

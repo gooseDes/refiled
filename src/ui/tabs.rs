@@ -10,6 +10,7 @@ pub(super) struct Tabs {
     pub add: gtk::Button,
     pub histories: RefCell<Vec<History>>,
     pub active: Cell<usize>,
+    closed: RefCell<std::collections::VecDeque<History>>,
     strip: TabStrip,
     scroll: gtk::Adjustment,
     items: RefCell<Vec<Tab>>,
@@ -80,6 +81,7 @@ impl Tabs {
             bar,
             histories: RefCell::new(folders.into_iter().map(History::new).collect()),
             active: Cell::new(active),
+            closed: RefCell::default(),
             strip,
             scroll: scroll.hadjustment(),
             add,
@@ -127,9 +129,20 @@ impl Window {
     }
 
     pub(super) fn open_in_new_tab(&self, folder: gio::File) {
+        self.open_history(History::new(folder));
+    }
+
+    pub(super) fn reopen_tab(&self) {
+        let history = self.tabs.closed.borrow_mut().pop_front();
+        if let Some(history) = history {
+            self.open_history(history);
+        }
+    }
+
+    fn open_history(&self, history: History) {
         let mut histories = self.tabs.histories.borrow_mut();
         let index = histories.len();
-        histories.push(History::new(folder));
+        histories.push(history);
         drop(histories);
         self.append_tab(true);
         self.tabs.bar.set_reveal_child(true);
@@ -185,7 +198,10 @@ impl Window {
             None
         };
         let mut histories = self.tabs.histories.borrow_mut();
-        histories.remove(index);
+        let mut closed = self.tabs.closed.borrow_mut();
+        closed.push_front(histories.remove(index));
+        closed.truncate(20);
+        drop(closed);
         let next = if index < active {
             active - 1
         } else {

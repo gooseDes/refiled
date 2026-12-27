@@ -56,6 +56,11 @@ impl Window {
                 return glib::Propagation::Stop;
             }
             let tab_action: Option<fn(&Window)> = match (key, modifiers) {
+                (gdk::Key::t, mods)
+                    if mods == primary | shift && state.feature("reopen-shortcut") =>
+                {
+                    Some(Window::reopen_tab)
+                }
                 (gdk::Key::w, mods) if mods == primary => Some(Window::close_current_tab),
                 (gdk::Key::Tab, mods) if mods == primary => Some(|state| state.cycle_tab(true)),
                 (gdk::Key::Tab | gdk::Key::ISO_Left_Tab, mods) if mods == primary | shift => {
@@ -68,6 +73,17 @@ impl Window {
                 return glib::Propagation::Stop;
             }
             if editing || state.search.scope.get().is_some() {
+                return glib::Propagation::Proceed;
+            }
+            if focus.as_ref().is_some_and(|widget| {
+                state
+                    .tools
+                    .split
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|pane| widget.is_ancestor(pane))
+            }) && key != gdk::Key::F3
+            {
                 return glib::Propagation::Proceed;
             }
             let canvas = state.layout.borrow().open && state.canvas.has_focus();
@@ -124,6 +140,40 @@ impl Window {
                     return glib::Propagation::Stop;
                 }
             }
+            if !in_menu && key == gdk::Key::F3 && modifiers.is_empty() {
+                state.toggle_split();
+                return glib::Propagation::Stop;
+            }
+            if !in_menu
+                && key == gdk::Key::p
+                && state.feature("pocket")
+                && (modifiers == primary || modifiers == primary | shift)
+            {
+                if modifiers == primary {
+                    state.show_pocket()
+                } else {
+                    state.collect_files(&state.selected_files(canvas));
+                }
+                return glib::Propagation::Stop;
+            }
+            if !in_menu
+                && key == gdk::Key::t
+                && modifiers == primary | alt
+                && !state.in_archive()
+                && !state.in_trash()
+                && state.current().is_native()
+            {
+                state.open_terminal();
+                return glib::Propagation::Stop;
+            }
+            if !in_menu
+                && key == gdk::Key::space
+                && modifiers.is_empty()
+                && state.quick_look(canvas)
+            {
+                state.clear_typeahead();
+                return glib::Propagation::Stop;
+            }
             if !in_menu && state.typeahead_key(key, modifiers, canvas) {
                 return glib::Propagation::Stop;
             }
@@ -156,8 +206,14 @@ impl Window {
                         state.enqueue(Job::Trash(files));
                     }
                 }
-                (gdk::Key::F5, mods) if mods.is_empty() => state.load(false),
-                (gdk::Key::r, mods) if mods == primary => state.load(false),
+                (gdk::Key::F5, mods) if mods.is_empty() => {
+                    state.refresh_details();
+                    state.load(false);
+                }
+                (gdk::Key::r, mods) if mods == primary => {
+                    state.refresh_details();
+                    state.load(false);
+                }
                 (gdk::Key::n, mods) if mods == primary | shift => state.new_item(true),
                 (gdk::Key::n, mods) if mods == primary | alt => state.new_item(false),
                 (gdk::Key::t, mods) if mods == primary | shift => state.open_terminal(),
@@ -213,6 +269,7 @@ fn shortcut_key(display: &gdk::Display, key: gdk::Key, code: u32) -> gdk::Key {
 
     // Linux GDK/XKB hardware codes, for a keymap that has no Latin group.
     match code {
+        33 => gdk::Key::p,
         25 => gdk::Key::w,
         27 => gdk::Key::r,
         28 => gdk::Key::t,

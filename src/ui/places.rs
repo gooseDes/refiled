@@ -162,6 +162,11 @@ impl Window {
 
         let menu = gio::Menu::new();
         menu.append(Some(&tr("New Window")), Some("win.new-window"));
+        menu.append(Some(&tr("Reopen Closed Tab")), Some("win.reopen"));
+        menu.append(Some(&tr("Second Pane  ·  F3")), Some("win.split"));
+        menu.append(Some(&tr("File Pocket  ·  Ctrl+P")), Some("win.pocket-open"));
+        menu.append(Some(&tr("Find Duplicate Files…")), Some("win.duplicates"));
+        menu.append(Some(&tr("File Operations…")), Some("win.history-open"));
         menu.append(Some(&tr("Undo Move")), Some("win.undo"));
         menu.append(Some(&tr("Show Hidden Files")), Some("win.hidden"));
         menu.append(Some(&tr("Bookmark Current Folder")), Some("win.bookmark"));

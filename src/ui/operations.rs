@@ -36,6 +36,7 @@ pub(super) enum Job {
     Move(Vec<Change>),
     RenameBatch(Vec<Change>),
     Undo,
+    UndoCopy(gio::File, String),
     Trash(Vec<gio::File>),
     Restore(Change),
     EmptyTrash,
@@ -59,14 +60,119 @@ pub(super) enum Job {
     },
 }
 
+struct Record {
+    title: String,
+    file: gio::File,
+    stamp: Option<String>,
+}
+
+async fn copy_stamp(file: &gio::File) -> Option<String> {
+    if !file.is_native() {
+        return None;
+    }
+    let info = file
+        .query_info_future(
+            "standard::type,id::file,etag::value",
+            gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+            glib::Priority::LOW,
+        )
+        .await
+        .ok()?;
+    if info.file_type() != gio::FileType::Regular {
+        return None;
+    }
+    Some(format!(
+        "{}:{}",
+        info.attribute_string("id::file")?,
+        info.etag()?
+    ))
+}
+
 #[derive(Default)]
 pub struct Operations {
+    records: RefCell<VecDeque<Record>>,
     queue: RefCell<VecDeque<Job>>,
     undo: RefCell<Vec<Vec<Change>>>,
     pub cancel: RefCell<Option<gio::Cancellable>>,
 }
 
 impl Window {
+    fn log_action(&self, title: String, file: &gio::File, stamp: Option<String>) {
+        if !self.feature("history") {
+            return;
+        }
+        let mut log = self.operations.records.borrow_mut();
+        log.push_front(Record {
+            title,
+            file: file.clone(),
+            stamp,
+        });
+        log.truncate(100);
+    }
+
+    pub(super) fn clear_history(&self) {
+        self.operations.records.borrow_mut().clear();
+    }
+
+    pub(super) fn show_history(&self) {
+        use adw::prelude::*;
+        let Some(parent) = self.window.upgrade() else {
+            return;
+        };
+        let (dialog, body, bar) = super::tools::sheet(&tr("File operations"));
+        if let Some(last) = self.operations.undo.borrow().last()
+            && let Some(change) = last.first()
+        {
+            let undo = gtk::Button::with_label(&tr("Undo Move"));
+            undo.set_tooltip_text(Some(&change.movement.to.parse_name()));
+            undo.set_sensitive(self.operations.cancel.borrow().is_none());
+            let weak = self.weak.clone();
+            let popup = dialog.downgrade();
+            undo.connect_clicked(move |_| {
+                if let Some(popup) = popup.upgrade() {
+                    popup.close();
+                }
+                if let Some(state) = weak.upgrade() {
+                    state.enqueue(Job::Undo);
+                }
+            });
+            bar.pack_start(&undo);
+        }
+        let list = super::tools::list();
+        for record in self.operations.records.borrow().iter() {
+            let row = super::tools::file_row(&record.file);
+            row.set_subtitle(&record.title);
+            row.set_tooltip_text(Some(&record.file.parse_name()));
+            if let Some(stamp) = record.stamp.clone() {
+                let button = gtk::Button::builder()
+                    .label(tr("Trash Copy"))
+                    .valign(gtk::Align::Center)
+                    .build();
+                let file = record.file.clone();
+                let weak = self.weak.clone();
+                let popup = dialog.downgrade();
+                button.connect_clicked(move |_| {
+                    if let Some(popup) = popup.upgrade() {
+                        popup.close();
+                    }
+                    if let Some(state) = weak.upgrade() {
+                        state.enqueue(Job::UndoCopy(file.clone(), stamp.clone()));
+                    }
+                });
+                row.add_suffix(&button);
+            }
+            list.append(&row);
+        }
+        if list.first_child().is_none() {
+            body.append(&super::views::status(
+                &tr("No recent operations"),
+                "document-open-recent-symbolic",
+            ));
+        }
+        body.append(&list);
+        dialog.present(Some(&parent));
+    }
+
     pub(super) fn enqueue(&self, job: Job) {
         let changes_archive = match &job {
             Job::Move(changes) | Job::RenameBatch(changes) => changes.iter().any(|change| {
@@ -153,6 +259,20 @@ impl Window {
                             }
                         }
                         Err(error) => state.operation_error(&error),
+                    }
+                }
+                Job::UndoCopy(file, stamp) => {
+                    if copy_stamp(&file).await.as_ref() == Some(&stamp) {
+                        match file.trash_future(glib::Priority::DEFAULT).await {
+                            Ok(()) => {
+                                state.operations.records.borrow_mut().retain(|r| {
+                                    !r.file.equal(&file) || r.stamp.as_ref() != Some(&stamp)
+                                });
+                            }
+                            Err(error) => state.operation_error(&error),
+                        }
+                    } else {
+                        state.toast(&tr("The copy has changed or is missing."));
                     }
                 }
                 Job::Undo => {
@@ -328,6 +448,12 @@ impl Window {
                     .map(|change| change.movement.from.clone())
                     .collect();
                 self.operations.undo.borrow_mut().push(completed);
+                if owner.is_none() {
+                    self.tools
+                        .pocket
+                        .borrow_mut()
+                        .retain(|item| !moved.iter().any(|file| item.equal(file)));
+                }
                 self.finish_cut(owner, &moved);
             }
             return;
@@ -370,7 +496,17 @@ impl Window {
             )
             .await;
             match result {
-                Ok(file) => copied_files.push(file),
+                Ok(file) => {
+                    if self.feature("history") {
+                        let stamp = copy_stamp(&file).await;
+                        self.log_action(
+                            format!("{} · {}", tr("Copied to"), destination.parse_name()),
+                            &file,
+                            stamp,
+                        );
+                    }
+                    copied_files.push(file);
+                }
                 Err(error) => self.operation_error(&error),
             }
         }
@@ -414,6 +550,7 @@ impl Window {
                     if let Some(error) = cleanup_error {
                         self.operation_error(&error);
                     }
+                    self.log_move(&change.movement.from, &change.movement.to);
                     let transfer = self.operation_transfer(&change);
                     self.apply_position(&change.movement.from, None);
                     self.apply_position(&change.movement.to, change.to_position);
@@ -484,10 +621,42 @@ impl Window {
         }
     }
 
+    fn log_move(&self, from: &gio::File, to: &gio::File) {
+        let action = if from.parent() == to.parent() {
+            tr("Renamed from")
+        } else {
+            tr("Moved from")
+        };
+        self.log_action(format!("{} · {}", action, from.parse_name()), to, None);
+        if from.parent() == to.parent()
+            && from
+                .parent()
+                .is_some_and(|parent| parent.equal(&self.current()))
+        {
+            let mut layout = self.layout.borrow_mut();
+            if layout.pins.remove(from.uri().as_str()) {
+                layout.pins.insert(to.uri().to_string());
+            }
+            for member in layout.stacks.iter_mut().flatten() {
+                if member == from.uri().as_str() {
+                    *member = to.uri().to_string();
+                }
+            }
+        }
+        let tag = self.data.borrow_mut().tags.remove(from.uri().as_str());
+        if let Some(tag) = tag {
+            self.data
+                .borrow_mut()
+                .tags
+                .insert(to.uri().to_string(), tag);
+        }
+    }
+
     pub(super) fn record_rename(&self, from: gio::File, to: gio::File, position: Option<Point>) {
         if from.equal(&to) {
             return;
         }
+        self.log_move(&from, &to);
         self.apply_position(&from, None);
         self.apply_position(&to, position);
         self.update_cut_location(&from, &to);
@@ -598,3 +767,6 @@ pub(super) fn delete_tree(
         })
     })
 }
+
+#[cfg(test)]
+mod integration;

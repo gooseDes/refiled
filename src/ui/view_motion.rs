@@ -955,7 +955,7 @@ impl Window {
         }
     }
 
-    fn activate_file_view(&self, name: &str) {
+    pub(super) fn activate_file_view(&self, name: &str) {
         let previous = self.file_views.visible_child();
         self.file_views.set_visible_child_name(name);
         let set_model = |scroller: gtk::Widget, model: Option<&gtk::MultiSelection>| {

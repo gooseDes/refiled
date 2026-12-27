@@ -56,6 +56,24 @@ impl Window {
         );
         options.append(Some(&tr("Folders First")), Some("win.sort-folders-first"));
         menu.append_section(None, &options);
+        let groups = gio::Menu::new();
+        for (key, label) in [
+            ("type", tr("File Type")),
+            ("date", tr("Date Modified")),
+            ("size", tr("Size")),
+            ("tag", tr("Color Tag")),
+        ] {
+            item(&groups, &label, "win.groups", key);
+        }
+        menu.append_submenu(Some(&tr("Group By")), &groups);
+        let group = gio::SimpleAction::new("groups", Some(glib::VariantTy::STRING));
+        let weak = self.weak.clone();
+        group.connect_activate(move |_, value| {
+            if let (Some(state), Some(key)) = (weak.upgrade(), value.and_then(glib::Variant::str)) {
+                state.groups(key);
+            }
+        });
+        window.add_action(&group);
         self.sort_button.set_menu_model(Some(&menu));
 
         let field = gio::SimpleAction::new_stateful(

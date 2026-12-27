@@ -9,8 +9,108 @@ use gtk::{gio, glib};
 
 const THEMES: [&str; 3] = ["system", "light", "dark"];
 
+fn features() -> Vec<(&'static str, String, String)> {
+    vec![
+        (
+            "folder-sizes",
+            tr("Folder sizes"),
+            tr("Measure local folders in the background in list view."),
+        ),
+        (
+            "modified-dates",
+            tr("Modification dates"),
+            tr("Show the date and time in list view."),
+        ),
+        (
+            "folder-views",
+            tr("Remember folder views"),
+            tr("Keep a separate grid or list preference for each folder."),
+        ),
+        (
+            "reopen-shortcut",
+            tr("Reopen a tab with Ctrl+Shift+T"),
+            tr("Switch off to keep Ctrl+Shift+T for the terminal. Ctrl+Alt+T also opens it."),
+        ),
+        (
+            "quick-look",
+            tr("Quick Look"),
+            tr("Press Space to preview a selected file."),
+        ),
+        (
+            "video-scrub",
+            tr("Video scrubbing"),
+            tr("Move across a video thumbnail to preview different frames."),
+        ),
+        (
+            "snap",
+            tr("Magnetic alignment"),
+            tr("Snap items to nearby rows and columns on the canvas."),
+        ),
+        (
+            "minimap",
+            tr("Canvas overview"),
+            tr("Show a miniature map when items extend beyond the visible area."),
+        ),
+        (
+            "history",
+            tr("File operation history"),
+            tr(
+                "Remember up to 100 operations in this window. Turning this off clears the history.",
+            ),
+        ),
+        (
+            "pocket",
+            tr("File pocket"),
+            tr("Collect files across folders for copying or moving."),
+        ),
+    ]
+}
+
 impl Window {
+    pub(super) fn feature(&self, name: &str) -> bool {
+        self.data
+            .borrow()
+            .features
+            .get(name)
+            .copied()
+            .unwrap_or(true)
+    }
+
+    fn setup_features(&self, window: &adw::ApplicationWindow) {
+        for (name, _, _) in features() {
+            let action =
+                gio::SimpleAction::new_stateful(name, None, &self.feature(name).to_variant());
+            let weak = self.weak.clone();
+            action.connect_change_state(move |_, value| {
+                if let (Some(state), Some(value)) = (weak.upgrade(), value)
+                    && let Some(enabled) = value.get::<bool>()
+                {
+                    state
+                        .data
+                        .borrow_mut()
+                        .features
+                        .insert(name.into(), enabled);
+                    state.schedule_data_save();
+                    state.sync_preference_action(name, value);
+                }
+            });
+            let weak = self.weak.clone();
+            action.connect_state_notify(move |_| {
+                if let Some(state) = weak.upgrade() {
+                    match name {
+                        "folder-sizes" | "modified-dates" => state.refresh_details(),
+                        "minimap" | "snap" => state.draw_canvas(),
+                        "history" if !state.feature(name) => state.clear_history(),
+                        _ => (),
+                    }
+                }
+            });
+            window.add_action(&action);
+        }
+    }
+
     pub(super) fn setup_preferences(&self, window: &adw::ApplicationWindow) {
+        self.setup_features(window);
         self.setup_material(window);
         self.setup_rounded_icons(window);
         let open = gio::SimpleAction::new("preferences", None);
@@ -201,6 +301,13 @@ impl Window {
         });
         browsing.add(&icons);
         general.add(&browsing);
+        let tools = adw::PreferencesGroup::builder()
+            .title(tr("Files and previews"))
+            .build();
+        for (name, title, subtitle) in features() {
+            tools.add(&toggle(&window, name, &title, &subtitle));
+        }
+        general.add(&tools);
         dialog.add(&general);
 
         let search = adw::PreferencesPage::builder()

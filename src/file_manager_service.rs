@@ -32,10 +32,11 @@ pub fn setup(app: &adw::Application, session: &Rc<ui::Session>) {
     let session = session.clone();
     app.connect_startup(move |app| {
         match register(app, session.clone()) {
-            Ok(registration) => runtime.replace(Some(registration)),
+            Ok(registration) => {
+                runtime.replace(Some(registration));
+            }
             Err(error) => {
                 eprintln!("FileManager1: {error}");
-                return;
             }
         };
     });
@@ -292,14 +293,13 @@ fn configure_activation(
     fs::create_dir_all(directory)?;
     let mut staging = tempfile::NamedTempFile::new_in(directory)?;
     staging.write_all(content.as_bytes())?;
-    if existing.is_some() {
+    if let Some(metadata) = existing {
         if !managed {
             // Keep the original entry, including a symlink, before replacing it atomically.
             let backup = path.with_extension("service.refiled-backup");
             if let Err(error) = fs::hard_link(&path, &backup) {
                 // A failed publish can leave a backup of this same entry for the next attempt.
                 use std::os::unix::fs::MetadataExt;
-                let metadata = existing.expect("existing activation entry");
                 if error.kind() != io::ErrorKind::AlreadyExists
                     || !fs::symlink_metadata(backup).is_ok_and(|saved| {
                         (saved.dev(), saved.ino()) == (metadata.dev(), metadata.ino())

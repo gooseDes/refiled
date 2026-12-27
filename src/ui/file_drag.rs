@@ -137,13 +137,11 @@ fn image_url_stem(bytes: &[u8]) -> Option<String> {
     let url = match std::str::from_utf8(bytes) {
         Ok(text) if !text.contains('\0') => text.to_string(),
         _ => {
-            let units = bytes.chunks_exact(2);
-            if !units.remainder().is_empty() {
+            let (units, remainder) = bytes.as_chunks::<2>();
+            if !remainder.is_empty() {
                 return None;
             }
-            let units: Vec<_> = units
-                .map(|pair| u16::from_ne_bytes([pair[0], pair[1]]))
-                .collect();
+            let units: Vec<_> = units.iter().copied().map(u16::from_ne_bytes).collect();
             String::from_utf16(&units).ok()?
         }
     };

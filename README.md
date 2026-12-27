@@ -26,7 +26,7 @@ Refiled then updates with the rest of your system when you run `sudo pacman -Syu
 For a one-time installation, download the Arch package from [GitHub Releases](https://github.com/gooseDes/refiled/releases/latest) and use its filename.
 
 ```sh
-sudo pacman -U ./refiled-bin-0.7.2-1-x86_64.pkg.tar.zst
+sudo pacman -U ./refiled-bin-0.8.0-1-x86_64.pkg.tar.zst
 ```
 
 **Debian 13 (amd64)**
@@ -34,7 +34,7 @@ sudo pacman -U ./refiled-bin-0.7.2-1-x86_64.pkg.tar.zst
 Download the `.deb` from [GitHub Releases](https://github.com/gooseDes/refiled/releases/latest) and use its filename.
 
 ```sh
-sudo apt install ./refiled_0.7.2-1_amd64.deb
+sudo apt install ./refiled_0.8.0-1_amd64.deb
 ```
 
 Launch **Refiled** from the application menu, or run `refiled /path/to/folder`.
@@ -105,6 +105,15 @@ The project uses GTK 4.12+, libadwaita 1.5+, and GLib/GIO 2.72+. On another dist
 
 | Action | Control |
 | --- | --- |
+| Inspect local files | Select a file and press Space. Left and Right switch files. Space or Esc closes Quick Look. It shows images, the first PDF page, up to 256 KiB of text, and audio or video supported by GTK’s media backend. |
+| Check media details | Press Alt+Enter. If available, FFprobe supplies resolution, codec, average frame rate, duration, bit rate, sample rate and channel count. |
+| Scrub a video | Hover over a video thumbnail in the grid or list, then move horizontally. Leaving the thumbnail restores the cached frame. |
+| Collect files | Press Ctrl+Shift+P or choose **Add to Pocket**. Navigate to the destination and press Ctrl+P to review, remove, copy or move collected items. The pocket holds references for the current window. |
+| Work in two folders | Press F3. Navigate the second pane independently and use the copy or move arrows beneath it. The arrow points toward the destination. Press F3 again to close it. |
+| Recover a closed tab | Ctrl+Shift+T restores the most recently closed tab with its navigation history. Each window remembers up to 20 closed tabs. |
+| Review file operations | Choose **File Operations** from the main menu for the last 100 moves, renames and copies in this window. Undo reverses the latest move or rename group. **Trash Copy** checks a local regular file’s identity and modification tag before moving it to Trash. |
+| Organize visually | Right-click selected items to assign a **Color Tag**. Under **Sort files → Group By**, inspect groups by type, date, size or tag and select a whole group. |
+| Find duplicate files | Choose **Find Duplicate Files** from the main menu. Refiled scans the current local folder recursively, compares equal-sized files by SHA-256, and skips symbolic links and other devices. Select a result to reveal it. Closing the dialog cancels the scan. |
 | Open the canvas | Use the toolbar toggle, or drop a folder at the left edge of the file pane while the canvas is closed. |
 | Place or unplace an item | Drag it between the canvas and the file pane. |
 | Move the camera | Drag the canvas with the middle mouse button. Use **Show all canvas items** to fit the layout. |
@@ -119,6 +128,9 @@ The project uses GTK 4.12+, libadwaita 1.5+, and GLib/GIO 2.72+. On another dist
 | Use tabs | Press Ctrl+T or use the plus button to open a tab. Ctrl+Tab switches tabs and Ctrl+W closes one. Refiled restores the tabs and selected location of the last window you closed. |
 | Set Refiled as the default | In **Settings → General → Files and Folders**, choose **Set as Default**. Applications that use the standard FileManager1 interface can also ask Refiled to open a folder and select a file. |
 | Manage sidebar locations | Right-click a bookmark, drive, or device for opening options and properties. The Trash menu also offers **Empty Trash…**. |
+| Draw a zone | Shift-drag over empty canvas space, then enter a name and choose a color. Right-click inside the zone to edit or remove it. Zones are visual guides and leave files on disk in place. |
+| Make a stack | Select several unpinned canvas items and right-click **Stack Selected**. Drag the stack as a group or click to spread its items out. |
+| Arrange items | Right-click **Pin in Place** to lock an item against dragging. Nearby centers snap into alignment. A miniature map appears when items extend outside the visible canvas. |
 | Keep notes | Right-click the canvas background to create a note. Double-click a note to edit it. |
 | Convert a local file | Right-click a supported file and choose **Convert To…**. Refiled saves the result beside the source with a unique name. |
 | Compress an image or video | Right-click a local image or video and choose **Compress to Size…**. Enter a maximum size in MB. Refiled uses an available FFmpeg hardware encoder and saves a copy beside the source if it meets the limit. |
@@ -139,9 +151,11 @@ The project uses GTK 4.12+, libadwaita 1.5+, and GLib/GIO 2.72+. On another dist
 | Rename or move to Trash | Press F2 to rename a selected item or Delete to move the selection to Trash. |
 | Rename several items | Select items in one local folder and press F2 or choose **Rename Selected…**. Preview text replacements or numbered names before applying them. Ctrl+Z undoes the batch. |
 | Create a file or folder | Ctrl+Alt+N creates a file and Ctrl+Shift+N creates a folder. Enter confirms the name and Esc closes the dialog. |
-| Navigate and inspect | Alt+Left and Alt+Right navigate history, Alt+Up goes to the parent folder, F5 or Ctrl+R refreshes, Alt+Enter opens Properties, and Ctrl+Shift+T opens a terminal. |
+| Navigate and inspect | Alt+Left and Alt+Right navigate history, Alt+Up goes to the parent folder, F5 or Ctrl+R refreshes, Alt+Enter opens Properties, and Ctrl+Alt+T opens a terminal in the current folder. |
 | Find hidden items or bookmark a folder | Ctrl+H toggles hidden items. Ctrl+D adds the current folder to the shared GTK bookmarks. You can also drag a folder onto **Bookmarks**. |
 | Manage Trash | Use **Move to Trash** in an item's context menu, and **Restore** in Trash. **Empty Trash…** in the main menu asks for confirmation. |
+
+**Settings → General → Files and previews** controls automatic folder sizing, modification dates, per-folder views, Quick Look, scrubbing, the pocket, operation history, snapping and the miniature map. Turn off the reopen shortcut here to restore the original Ctrl+Shift+T terminal binding. List view measures visible local folders in the background. An ellipsis indicates pending work and a dash indicates unavailable details. F5 refreshes nested sizes.
 
 Canvas state is stored separately for each folder in `${XDG_DATA_HOME:-~/.local/share}/refiled/state.json`. When that file is absent, Refiled reads the previous File Canvas state from `file-canvas/state.json` in the same data directory and uses the new path for subsequent saves. Bookmarks are shared with GNOME Files via `${XDG_CONFIG_HOME:-~/.config}/gtk-3.0/bookmarks`. GTK loads the normal user stylesheet from `gtk-4.0/gtk.css`. Interface strings use the `refiled` gettext domain and can be extracted with `xgettext --language=Rust --keyword=tr`.
 
@@ -160,6 +174,8 @@ Recently opened folders are cached for the current session and refreshed in the 
 Large and remote folders display entries while they load and finish sorting after the scan. Remote files use icons for browsing. Press F5 to refresh after changing files on the connected device.
 
 ## Verify locally
+
+Run `./scripts/test-ui.sh` for a disposable Wayland session with Cage, Python 3, D-Bus and FFmpeg. It exercises previews, file operations, preferences, tabs and canvas interactions.
 
 Run `cargo test` for the storage, motion, file operations, and search tests. The filesystem tests create their own temporary fixtures.
 

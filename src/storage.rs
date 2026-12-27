@@ -37,8 +37,19 @@ pub struct Note {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Zone {
+    pub start: Point,
+    pub size: Point,
+    pub name: String,
+    pub color: u8,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Layout {
+    pub zones: Vec<Zone>,
+    pub pins: std::collections::BTreeSet<String>,
+    pub stacks: Vec<Vec<String>>,
     pub open: bool,
     pub zoom: f64,
     pub camera: Point,
@@ -50,6 +61,9 @@ pub struct Layout {
 impl Default for Layout {
     fn default() -> Self {
         Self {
+            zones: Vec::new(),
+            pins: Default::default(),
+            stacks: Vec::new(),
             open: false,
             zoom: 1.0,
             camera: Point::default(),
@@ -60,6 +74,22 @@ impl Default for Layout {
 }
 
 impl Layout {
+    pub fn prune_groups(&mut self) -> bool {
+        let mut changed = false;
+        self.pins.retain(|uri| {
+            let keep = self.positions.contains_key(uri);
+            changed |= !keep;
+            keep
+        });
+        self.stacks.retain_mut(|group| {
+            let len = group.len();
+            group.retain(|uri| self.positions.contains_key(uri));
+            changed |= group.len() != len || group.len() < 2;
+            group.len() >= 2
+        });
+        changed
+    }
+
     pub fn world(&self, screen: Point) -> Point {
         screen.minus(self.camera).scale(self.zoom.recip())
     }
@@ -81,6 +111,9 @@ pub struct Data {
     pub folders: BTreeMap<String, Layout>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub folder_sorts: BTreeMap<String, crate::files::SortOrder>,
+    pub tags: BTreeMap<String, u8>,
+    pub features: BTreeMap<String, bool>,
+    pub folder_views: BTreeMap<String, bool>,
     pub show_hidden: bool,
     pub grid: bool,
     pub theme: String,
@@ -102,6 +135,9 @@ impl Default for Data {
         Self {
             folders: BTreeMap::new(),
             folder_sorts: BTreeMap::new(),
+            tags: BTreeMap::new(),
+            features: BTreeMap::new(),
+            folder_views: BTreeMap::new(),
             show_hidden: false,
             grid: false,
             theme: String::new(),

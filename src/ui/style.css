@@ -165,3 +165,12 @@ window.refiled-window {
   background-color: var(--accent-bg-color, @theme_selected_bg_color);
   color: var(--accent-fg-color, @theme_selected_fg_color);
 }
+.preview-stage { margin: 0 12px 12px; border-radius: 14px; background: alpha(currentColor,.045); }
+.second-pane { min-width: 320px; padding: 6px 8px 10px; border-left: 1px solid alpha(currentColor,.12); }
+.tag-red { box-shadow: inset 4px 0 #e85c6c; }
+.tag-gold { box-shadow: inset 4px 0 #e6ab32; }
+.tag-green { box-shadow: inset 4px 0 #38b983; }
+.tag-blue { box-shadow: inset 4px 0 #4a9ef8; }
+.tag-purple { box-shadow: inset 4px 0 #af77ea; }
+.canvas-item.stacked { background: @window_bg_color; border: 1px solid alpha(currentColor,.24); border-radius: 14px; }
+.canvas-item.pinned { outline: 2px dashed alpha(@accent_color,.72); outline-offset: -2px; }

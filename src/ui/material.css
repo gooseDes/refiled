@@ -274,3 +274,6 @@ window.refiled-window {
 .refiled-window switch:checked > slider {
   background-color: @m3_on_primary;
 }
+.refiled-window .preview-stage { background: @m3_surface_container; border-radius: 26px; }
+.refiled-window .second-pane { margin: 8px; background: @m3_surface_container; border-radius: 24px; border: none; }
+.refiled-window .canvas-item.stacked { background: @m3_surface_high; color: @m3_on_surface; border-radius: 20px; }

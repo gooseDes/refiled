@@ -3,7 +3,7 @@ use adw::prelude::*;
 use gettextrs::{gettext as tr, ngettext};
 use gtk::{gio, glib};
 
-const INFO: &str = "standard::type,standard::display-name,standard::icon,standard::size,time::modified,time::created,access::can-read,access::can-write,owner::user,owner::group,unix::mode";
+const INFO: &str = "standard::type,standard::display-name,standard::fast-content-type,standard::icon,standard::size,time::modified,time::created,access::can-read,access::can-write,owner::user,owner::group,unix::mode";
 
 fn date_row(title: &str) -> (gtk::Box, gtk::Label) {
     let row = gtk::Box::new(gtk::Orientation::Vertical, 3);
@@ -39,7 +39,7 @@ impl Window {
         let dialog = adw::Dialog::builder()
             .title(tr("Properties"))
             .content_width(470)
-            .content_height(485)
+            .content_height(620)
             .build();
         let header = adw::HeaderBar::builder()
             .show_start_title_buttons(false)
@@ -182,6 +182,16 @@ impl Window {
                     }
                 });
             }
+            let media_type = entry.content_type().filter(|mime| {
+                ["image/", "video/", "audio/"]
+                    .iter()
+                    .any(|prefix| mime.starts_with(prefix))
+                    && super::preview::available(&entry)
+                    && archive.is_none()
+                    && weak
+                        .upgrade()
+                        .is_some_and(|state| !state.uses_remote_storage(&file))
+            });
             open.connect_clicked(move |_| {
                 if let Some(dialog) = dialog_ref.upgrade() {
                     dialog.close();
@@ -213,7 +223,7 @@ impl Window {
                 let (count, size) = if let Some(archive) = archive {
                     archive.folder_stats(&file).await
                 } else {
-                    folder_size(file).await
+                    measure(file.clone(), false).await.unwrap_or_default()
                 };
                 let size = glib::format_size(size);
                 let format = ngettext(
@@ -230,6 +240,29 @@ impl Window {
                 summary.set_label(&glib::format_size(info.size().max(0) as u64));
             }
             spinner.set_visible(false);
+            if let Some(mime) = media_type
+                && let Some(data) = super::media::probe(&file).await
+            {
+                let rows = super::media::details(&data, mime.starts_with("image/"));
+                if !rows.is_empty() {
+                    let group = gtk::ListBox::builder()
+                        .selection_mode(gtk::SelectionMode::None)
+                        .css_classes(["boxed-list"])
+                        .build();
+                    for (title, value) in rows {
+                        let row = adw::ActionRow::builder().title(title).build();
+                        row.add_suffix(
+                            &gtk::Label::builder()
+                                .label(value)
+                                .selectable(true)
+                                .css_classes(["numeric", "dim-label"])
+                                .build(),
+                        );
+                        group.append(&row);
+                    }
+                    details.prepend(&group);
+                }
+            }
         });
         dialog.connect_closed(move |_| task.abort());
         dialog.present(Some(&parent));
@@ -271,7 +304,7 @@ fn populate_permissions(row: &adw::ExpanderRow, info: &gio::FileInfo, directory:
     row.set_visible(true);
 }
 
-async fn folder_size(folder: gio::File) -> (u64, u64) {
+pub(super) async fn measure(folder: gio::File, strict: bool) -> Option<(u64, u64)> {
     let (mut count, mut size) = (0u64, 0u64);
     let mut pending = vec![folder];
     while let Some(folder) = pending.pop() {
@@ -283,9 +316,18 @@ async fn folder_size(folder: gio::File) -> (u64, u64) {
             )
             .await
         else {
+            if strict {
+                return None;
+            }
             continue;
         };
-        while let Ok(batch) = children.next_files_future(128, glib::Priority::LOW).await {
+        loop {
+            let Ok(batch) = children.next_files_future(128, glib::Priority::LOW).await else {
+                if strict {
+                    return None;
+                }
+                break;
+            };
             if batch.is_empty() {
                 break;
             }
@@ -299,5 +341,5 @@ async fn folder_size(folder: gio::File) -> (u64, u64) {
             }
         }
     }
-    (count, size)
+    Some((count, size))
 }

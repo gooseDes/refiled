@@ -133,7 +133,7 @@ pub(super) async fn load(entry: &Entry, canvas: bool) -> Option<pixbuf::Pixbuf> 
     preview_command(program, args).await
 }
 
-async fn decode_file(file: gio::File, size: i32) -> Option<pixbuf::Pixbuf> {
+pub(super) async fn decode_file(file: gio::File, size: i32) -> Option<pixbuf::Pixbuf> {
     decode_off_thread(move || {
         let stream = file.read(gio::Cancellable::NONE).ok()?;
         decode(&stream, size)
@@ -178,6 +178,18 @@ async fn preview_command<'a>(
     program: &str,
     args: impl IntoIterator<Item = &'a OsStr>,
 ) -> Option<pixbuf::Pixbuf> {
+    let bytes = output(program, args).await?;
+    decode_bytes(bytes, PREVIEW_SIZE).await
+}
+
+pub(super) async fn decode_bytes(bytes: glib::Bytes, size: i32) -> Option<pixbuf::Pixbuf> {
+    decode_off_thread(move || decode(&gio::MemoryInputStream::from_bytes(&bytes), size)).await
+}
+
+pub(super) async fn output<'a>(
+    program: &str,
+    args: impl IntoIterator<Item = &'a OsStr>,
+) -> Option<glib::Bytes> {
     let program = glib::find_program_in_path(program)?;
     let mut owned = vec![program.into_os_string()];
     owned.extend(args.into_iter().map(OsStr::to_os_string));
@@ -187,23 +199,30 @@ async fn preview_command<'a>(
         gio::SubprocessFlags::STDOUT_PIPE | gio::SubprocessFlags::STDERR_SILENCE,
     )
     .ok()?;
-    // The worker may be waiting on damaged or slow media.
-    let child = process.clone();
+    // Leaving a thumbnail or closing a preview cancels the child as well.
+    struct Guard(Option<gio::Subprocess>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Some(process) = self.0.take() {
+                process.force_exit();
+            }
+        }
+    }
+    let mut guard = Guard(Some(process.clone()));
     let timeout = glib::timeout_future(Duration::from_secs(6));
-    let timer = glib::spawn_future_local(async move {
-        timeout.await;
-        child.force_exit();
-    });
-    let result = process.communicate_future(None).await;
-    timer.abort();
+    let result = match futures_util::future::select(process.communicate_future(None), timeout).await
+    {
+        futures_util::future::Either::Left((result, _)) => result,
+        futures_util::future::Either::Right(_) => return None,
+    };
+    guard.0.take();
     let (Some(bytes), _) = result.ok()? else {
         return None;
     };
     if !process.is_successful() || bytes.is_empty() {
         return None;
     }
-    decode_off_thread(move || decode(&gio::MemoryInputStream::from_bytes(&bytes), PREVIEW_SIZE))
-        .await
+    Some(bytes)
 }
 
 pub(super) fn show(icon: &gtk::Image, preview: &pixbuf::Pixbuf, size: i32) {

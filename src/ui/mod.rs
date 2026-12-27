@@ -8,9 +8,11 @@ mod compression;
 mod context;
 mod conversion;
 mod copy_files;
+mod details;
 mod dialog_backdrop;
 mod file_drag;
 mod file_model;
+mod file_previews;
 mod folder_cache;
 mod folder_watch;
 mod hero;
@@ -18,15 +20,18 @@ mod icon_zoom;
 mod indexing;
 mod kde_connect;
 mod material;
+mod media;
 mod motion;
 mod name_dialog;
 mod notes;
 mod operations;
+mod organize;
 mod path_entry;
 mod places;
 mod preferences;
 mod preview;
 mod properties;
+mod quick_look;
 mod rounded_icons;
 mod scroll;
 mod search;
@@ -35,6 +40,7 @@ mod sorting;
 mod tab_pages;
 mod tab_strip;
 mod tabs;
+mod tools;
 mod typeahead;
 mod view_motion;
 mod views;
@@ -120,7 +126,9 @@ pub struct Window {
     hero_layer: gtk::Fixed,
     list_icons: motion::IconMap,
     grid_icons: motion::IconMap,
-    file_previews: views::FilePreviews,
+    file_previews: file_previews::FilePreviews,
+    tools: tools::Tools,
+    sizes: details::Sizes,
     row_updates: views::RowUpdates,
     layout: RefCell<Layout>,
     data: Rc<RefCell<Data>>,
@@ -331,7 +339,22 @@ impl Window {
         file_pane.add_overlay(&folder_loading);
         panes.set_end_child(Some(&file_pane));
         let body = gtk::Overlay::new();
-        body.set_child(Some(&panes));
+        let split = gtk::Revealer::builder()
+            .transition_type(gtk::RevealerTransitionType::SlideLeft)
+            .transition_duration(245)
+            .build();
+        split.connect_child_revealed_notify(|pane| {
+            if !pane.reveals_child() && !pane.is_child_revealed() {
+                pane.set_child(gtk::Widget::NONE);
+            }
+        });
+        let halves = gtk::Paned::new(gtk::Orientation::Horizontal);
+        halves.set_start_child(Some(&panes));
+        halves.set_end_child(Some(&split));
+        halves.set_resize_start_child(true);
+        halves.set_resize_end_child(true);
+        halves.set_shrink_end_child(false);
+        body.set_child(Some(&halves));
         body.set_hexpand(true);
         body.set_vexpand(true);
         let thumbnail_loading = loading_indicator(&tr("Loading previews…"));
@@ -438,7 +461,9 @@ impl Window {
             hero_layer,
             list_icons: motion::IconMap::default(),
             grid_icons: motion::IconMap::default(),
-            file_previews: views::FilePreviews::default(),
+            file_previews: file_previews::FilePreviews::default(),
+            tools: tools::Tools::default(),
+            sizes: details::Sizes::default(),
             row_updates: views::RowUpdates::default(),
             layout: RefCell::new(Layout::default()),
             data: data.clone(),
@@ -483,6 +508,7 @@ impl Window {
                 state.cancel_reload();
                 state.monitor.take();
                 state.row_updates.cancel();
+                state.sizes.clear();
                 state.close_bubble();
                 if window.application().is_some_and(|app| {
                     app.windows()
@@ -542,6 +568,8 @@ impl Window {
         state.setup_typeahead(&window);
         state.setup_empty_menu();
         state.setup();
+        state.tools.split.replace(Some(split));
+        state.setup_tools(&window);
         state.setup_sorting(&window);
         state.setup_tabs(&window);
         state.open_location();
@@ -584,6 +612,14 @@ impl Window {
         let add_view = |child: &gtk::Widget, name| {
             let view = scroll::build(child);
             self.watch_file_previews(&view);
+            if name == "list" {
+                let weak = self.weak.clone();
+                view.connect_unmap(move |_| {
+                    if let Some(state) = weak.upgrade() {
+                        state.sizes.stop();
+                    }
+                });
+            }
             let motion = scroll::SmoothScroll::attach(&view, &self.data, Some(self.weak.clone()));
             self.file_views.add_named(&view, Some(name));
             motion
@@ -598,7 +634,15 @@ impl Window {
                 if let Some(state) = weak.upgrade() {
                     let grid = state.file_views.visible_child_name().as_deref() != Some("grid");
                     state.switch_file_view(grid);
-                    state.data.borrow_mut().grid = grid;
+                    if state.feature("folder-views") {
+                        state
+                            .data
+                            .borrow_mut()
+                            .folder_views
+                            .insert(state.current().uri().to_string(), grid);
+                    } else {
+                        state.data.borrow_mut().grid = grid;
+                    }
                     state.schedule_save();
                     button.set_icon_name(if grid {
                         "view-list-symbolic"
@@ -621,9 +665,7 @@ impl Window {
                 }
             });
         }
-        if self.data.borrow().grid {
-            self.view_button.emit_clicked();
-        }
+
         self.populate_sidebar();
         self.setup_canvas();
         self.setup_bubble();
@@ -756,6 +798,7 @@ impl Window {
 
     fn open_location(&self) {
         self.back_swipe.cancel();
+        self.sizes.clear();
         self.row_updates.cancel();
         if let Some(scrolls) = self.file_scroll.get() {
             for scroll in scrolls {
@@ -769,6 +812,31 @@ impl Window {
         self.close_path_editor();
         self.close_search(false);
         let folder = self.current();
+        let grid = {
+            let data = self.data.borrow();
+            if self.feature("folder-views") {
+                data.folder_views
+                    .get(folder.uri().as_str())
+                    .copied()
+                    .unwrap_or(data.grid)
+            } else {
+                data.grid
+            }
+        };
+        if grid != (self.file_views.visible_child_name().as_deref() == Some("grid")) {
+            self.stop_file_motion();
+            self.activate_file_view(if grid { "grid" } else { "list" });
+            self.view_button.set_icon_name(if grid {
+                "view-list-symbolic"
+            } else {
+                "view-grid-symbolic"
+            });
+            self.view_button.set_tooltip_text(Some(&if grid {
+                tr("Switch to list view")
+            } else {
+                tr("Switch to grid view")
+            }));
+        }
         let archived = self.archive_contains(&folder);
         self.archive_notice.set_revealed(archived);
         self.canvas_button.set_visible(!archived);
@@ -1040,14 +1108,18 @@ impl Window {
                                 );
                             }
                             let mut layout = state.layout.borrow_mut();
-                            if !layout.positions.is_empty() {
+                            if !layout.positions.is_empty()
+                                || !layout.stacks.is_empty()
+                                || !layout.pins.is_empty()
+                            {
                                 let valid: std::collections::HashSet<_> =
                                     entries.iter().map(Entry::uri).collect();
                                 let count = layout.positions.len();
                                 layout
                                     .positions
                                     .retain(|uri, _| valid.contains(uri.as_str()));
-                                let changed = count != layout.positions.len();
+                                let changed =
+                                    layout.prune_groups() || count != layout.positions.len();
                                 drop(layout);
                                 if changed {
                                     state.schedule_save();
