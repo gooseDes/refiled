@@ -2,12 +2,12 @@ use super::{
     Window,
     icon_zoom::{MAX_ZOOM, MIN_ZOOM},
 };
+use crate::file_manager_service::{self, FOLDER_TYPE};
 use adw::prelude::*;
 use gettextrs::gettext as tr;
 use gtk::{gio, glib};
 
 const THEMES: [&str; 3] = ["system", "light", "dark"];
-const FOLDER_TYPE: &str = "inode/directory";
 
 impl Window {
     pub(super) fn setup_preferences(&self, window: &adw::ApplicationWindow) {
@@ -159,7 +159,8 @@ impl Window {
         let browsing = adw::PreferencesGroup::builder()
             .title(tr("Files and Folders"))
             .build();
-        browsing.add(&default_file_manager_row(&dialog));
+        let bus = window.application().and_then(|app| app.dbus_connection());
+        browsing.add(&default_file_manager_row(&dialog, bus));
         browsing.add(&toggle(
             &window,
             "hidden",
@@ -235,7 +236,10 @@ impl Window {
     }
 }
 
-fn default_file_manager_row(dialog: &adw::PreferencesDialog) -> adw::ActionRow {
+fn default_file_manager_row(
+    dialog: &adw::PreferencesDialog,
+    bus: Option<gio::DBusConnection>,
+) -> adw::ActionRow {
     let row = adw::ActionRow::builder()
         .title(tr("Default File Manager"))
         .build();
@@ -247,37 +251,87 @@ fn default_file_manager_row(dialog: &adw::PreferencesDialog) -> adw::ActionRow {
     row.set_activatable_widget(Some(&button));
 
     let desktop_id = format!("{}.desktop", crate::APP_ID);
-    refresh_default_file_manager(&row, &button, &desktop_id);
-    let row_ref = row.downgrade();
-    let dialog_ref = dialog.downgrade();
-    button.connect_clicked(move |button| {
-        let (Some(row), Some(dialog)) = (row_ref.upgrade(), dialog_ref.upgrade()) else {
-            return;
-        };
-        if let Some(app) = installed_file_manager(&desktop_id) {
-            match app.set_as_default_for_type(FOLDER_TYPE) {
-                Ok(()) if is_default_file_manager(&desktop_id) => {}
-                Ok(()) => dialog.add_toast(adw::Toast::new(&tr(
-                    "The desktop still reports a different default for folders.",
-                ))),
-                Err(error) => dialog.add_toast(adw::Toast::new(&format!(
-                    "{} {}",
-                    tr("Could not set the default file manager."),
-                    glib::markup_escape_text(&error.to_string())
-                ))),
+    let refresh = {
+        let row = row.downgrade();
+        let button = button.downgrade();
+        let desktop_id = desktop_id.clone();
+        let bus = bus.clone();
+        move || {
+            if let (Some(row), Some(button)) = (row.upgrade(), button.upgrade()) {
+                refresh_default_file_manager(&row, &button, &desktop_id, bus.as_ref());
             }
         }
-        refresh_default_file_manager(&row, button, &desktop_id);
+    };
+    let monitor = gio::AppInfoMonitor::get();
+    let handler = monitor.connect_changed({
+        let refresh = refresh.clone();
+        move |_| refresh()
+    });
+    let subscription = bus
+        .as_ref()
+        .map(|bus| file_manager_service::watch_owner(bus, refresh.clone()));
+    let watchers = std::cell::Cell::new(Some((handler, subscription)));
+    row.connect_destroy(move |_| {
+        if let Some((handler, subscription)) = watchers.take() {
+            monitor.disconnect(handler);
+            drop(subscription);
+        }
+    });
+    refresh();
+
+    let dialog_ref = dialog.downgrade();
+    button.connect_clicked(move |_| {
+        let (Some(dialog), Some(app)) = (dialog_ref.upgrade(), installed_file_manager(&desktop_id))
+        else {
+            return;
+        };
+        let message = if !file_manager_service::is_folder_default()
+            && let Err(error) = app.set_as_default_for_type(FOLDER_TYPE)
+        {
+            Some(format!(
+                "{} {}",
+                tr("Could not set the default file manager."),
+                glib::markup_escape_text(&error.to_string())
+            ))
+        } else if !file_manager_service::is_folder_default() {
+            Some(tr("The desktop still reports a different default for folders."))
+        } else if let Some(bus) = &bus {
+            match file_manager_service::set_bus_default(bus) {
+                Ok(true) => None,
+                Ok(false) => Some(tr(
+                    "Another file manager still owns the D-Bus service. Refiled is waiting for the name to become available.",
+                )),
+                Err(error) => Some(format!(
+                    "{} {}",
+                    tr("Could not set the default file manager on D-Bus."),
+                    glib::markup_escape_text(&error.to_string())
+                )),
+            }
+        } else {
+            Some(tr("The D-Bus session bus is unavailable."))
+        };
+        if let Some(message) = message {
+            dialog.add_toast(adw::Toast::new(&message));
+        }
+        refresh();
     });
     row
 }
 
-fn refresh_default_file_manager(row: &adw::ActionRow, button: &gtk::Button, desktop_id: &str) {
+fn refresh_default_file_manager(
+    row: &adw::ActionRow,
+    button: &gtk::Button,
+    desktop_id: &str,
+    bus: Option<&gio::DBusConnection>,
+) {
     let registered = installed_file_manager(desktop_id).is_some();
-    let is_default = registered && is_default_file_manager(desktop_id);
-    button.set_sensitive(registered && !is_default);
-    row.set_subtitle(&if is_default {
-        tr("Refiled is the default for opening folders.")
+    let folders_default = registered && file_manager_service::is_folder_default();
+    let bus_default = folders_default && bus.is_some_and(file_manager_service::is_bus_default);
+    button.set_sensitive(registered && !bus_default);
+    row.set_subtitle(&if bus_default {
+        tr("Refiled is the default for opening folders and for the D-Bus file manager service.")
+    } else if folders_default {
+        tr("Refiled opens folders by default. The D-Bus file manager service still needs attention.")
     } else if registered {
         tr("Open folders from other applications in Refiled.")
     } else {
@@ -289,13 +343,6 @@ fn installed_file_manager(desktop_id: &str) -> Option<gio::AppInfo> {
     gio::AppInfo::all()
         .into_iter()
         .find(|app| app.id().as_deref() == Some(desktop_id))
-}
-
-fn is_default_file_manager(desktop_id: &str) -> bool {
-    gio::AppInfo::default_for_type(FOLDER_TYPE, false)
-        .and_then(|app| app.id())
-        .as_deref()
-        == Some(desktop_id)
 }
 
 fn preference_state(window: &adw::ApplicationWindow, name: &str) -> gtk::PropertyExpression {
