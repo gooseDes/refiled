@@ -20,6 +20,35 @@ pub fn update_icon(image: &gtk::Image, entry: &Entry, size: i32) {
     image.set_pixel_size(size);
 }
 
+pub(super) fn enable_rubberband(view: &impl IsA<gtk::Widget>) {
+    let press = gtk::GestureClick::builder()
+        .button(1)
+        .propagation_phase(gtk::PropagationPhase::Capture)
+        .build();
+    press.connect_pressed(|press, _, x, y| {
+        let Some(view) = press.widget() else {
+            return;
+        };
+        let is_file = |widget: &gtk::Widget| {
+            widget.has_css_class("file-row") || widget.has_css_class("file-tile")
+        };
+        // Leave drags from the file content to its drag source.
+        let on_file = view
+            .pick(x, y, gtk::PickFlags::DEFAULT)
+            .is_some_and(|hit| is_file(&hit) || hit.parent().as_ref().is_some_and(is_file));
+        view.set_property("enable-rubberband", !on_file);
+        if !on_file
+            && !view
+                .root()
+                .and_then(|root| root.focus())
+                .is_some_and(|focus| focus == view || focus.is_ancestor(&view))
+        {
+            view.grab_focus();
+        }
+    });
+    view.add_controller(press);
+}
+
 pub fn factory(grid: bool, state: Weak<Window>) -> gtk::SignalListItemFactory {
     let factory = gtk::SignalListItemFactory::new();
     let setup_state = state.clone();
@@ -54,21 +83,47 @@ pub fn factory(grid: bool, state: Weak<Window>) -> gtk::SignalListItemFactory {
         }
         let drag_item = item.downgrade();
         let drag_state = setup_state.clone();
-        row.add_controller(super::canvas::drag_source(&row, move || {
-            if drag_state.upgrade()?.in_archive() {
-                return None;
-            }
-            let object = drag_item
-                .upgrade()?
-                .item()?
-                .downcast::<glib::BoxedAnyObject>()
-                .ok()?;
-            let entry = object.borrow::<Entry>().clone();
-            Some(super::canvas::Payload {
-                entry,
-                from_folder: None,
-            })
-        }));
+        row.add_controller(super::canvas::drag_source(
+            &row,
+            setup_state.clone(),
+            true,
+            move |_, _| {
+                let state = drag_state.upgrade()?;
+                if state.in_archive() || state.in_trash() {
+                    return None;
+                }
+                let object = drag_item
+                    .upgrade()?
+                    .item()?
+                    .downcast::<glib::BoxedAnyObject>()
+                    .ok()?;
+                let entry = object.borrow::<Entry>().clone();
+                let files = state.context_files(&entry, false);
+                Some((
+                    super::canvas::Payload {
+                        entry,
+                        from_folder: None,
+                    },
+                    files,
+                ))
+            },
+        ));
+        if let Some(state) = setup_state.upgrade() {
+            let item = item.downgrade();
+            let folder = move || {
+                let object = item
+                    .upgrade()?
+                    .item()
+                    .and_downcast::<glib::BoxedAnyObject>()?;
+                let entry = object.borrow::<Entry>();
+                entry.is_folder().then(|| entry.file.clone())
+            };
+            let destination = folder.clone();
+            let target =
+                state.file_drop_target(move |_, _| destination().map(|folder| (folder, None)));
+            target.connect_accept(move |_, _| folder().is_some());
+            row.add_controller(target);
+        }
         Window::file_row_menu(&row, item, setup_state.clone());
         item.set_child(Some(&row));
     });

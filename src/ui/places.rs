@@ -288,12 +288,9 @@ impl Window {
                 return false;
             };
             state.set_bookmark_highlight(false);
-            if let Some(payload) = super::canvas::local_drag_payload(target).or_else(|| {
-                value
-                    .get::<glib::BoxedAnyObject>()
-                    .ok()
-                    .map(|object| object.borrow::<super::canvas::Payload>().clone())
-            }) {
+            if let Some(payload) = super::canvas::local_drag_payload(target)
+                .or_else(|| super::canvas::drag_payload(value))
+            {
                 if payload.entry.is_folder() {
                     state.modify_bookmark(payload.entry.file.clone(), false);
                     return true;

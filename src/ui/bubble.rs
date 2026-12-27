@@ -8,7 +8,6 @@ use crate::{
     files::{self, Entry},
     storage::Point,
 };
-use adw::prelude::AdwApplicationWindowExt;
 use gettextrs::gettext as tr;
 use gtk::{gio, glib, graphene, prelude::*};
 use std::{
@@ -114,24 +113,6 @@ impl Window {
             }
         });
         window.add_controller(click);
-        let keys = gtk::EventControllerKey::new();
-        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let weak = self.weak.clone();
-        keys.connect_key_pressed(move |_, key, _, _| {
-            if key == gtk::gdk::Key::Escape
-                && let Some(state) = weak.upgrade()
-                && state
-                    .window
-                    .upgrade()
-                    .is_some_and(|window| window.visible_dialog().is_none())
-                && state.bubble.borrow().is_some()
-            {
-                state.close_bubble();
-                return glib::Propagation::Stop;
-            }
-            glib::Propagation::Proceed
-        });
-        window.add_controller(keys);
     }
 
     pub(super) fn close_bubble(&self) {
@@ -225,16 +206,20 @@ impl Window {
             );
             let item_ref = item.downgrade();
             let from = folder_name.clone();
-            let source = drag_source(&row, move || {
+            let source = drag_source(&row, weak.clone(), true, move |_, _| {
                 let object = item_ref
                     .upgrade()?
                     .item()
                     .and_downcast::<glib::BoxedAnyObject>()?;
                 let entry = object.borrow::<Entry>().clone();
-                Some(Payload {
-                    entry,
-                    from_folder: Some(from.clone()),
-                })
+                let files = vec![entry.file.clone()];
+                Some((
+                    Payload {
+                        entry,
+                        from_folder: Some(from.clone()),
+                    },
+                    files,
+                ))
             });
             let state = weak.clone();
             let message = tr("Move from {}").replace("{}", &folder_name);

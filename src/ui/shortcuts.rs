@@ -74,6 +74,33 @@ impl Window {
             let in_menu = focus.is_some_and(|focus| {
                 focus.is::<gtk::Popover>() || focus.ancestor(gtk::Popover::static_type()).is_some()
             });
+            if !in_menu && key == gdk::Key::Escape && modifiers.is_empty() {
+                let typeahead = state.typeahead_key(key, modifiers, canvas);
+                let bubble_open = state.bubble.borrow().is_some();
+                state.close_bubble();
+                let cleared = if canvas {
+                    let cleared = state.canvas.clear_selection();
+                    if cleared {
+                        state.draw_canvas();
+                    }
+                    cleared
+                } else {
+                    if let Some(view) = state
+                        .file_views
+                        .visible_child()
+                        .and_downcast::<gtk::ScrolledWindow>()
+                        .and_then(|scroller| scroller.child())
+                    {
+                        view.set_property("enable-rubberband", false);
+                    }
+                    !state.selection.selection().is_empty() && state.selection.unselect_all()
+                };
+                return if typeahead || bubble_open || cleared {
+                    glib::Propagation::Stop
+                } else {
+                    glib::Propagation::Proceed
+                };
+            }
             if !in_menu && (modifiers == primary || modifiers == primary | shift) {
                 let steps = match key {
                     gdk::Key::plus | gdk::Key::equal | gdk::Key::KP_Add => 1,

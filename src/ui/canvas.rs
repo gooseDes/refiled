@@ -25,11 +25,18 @@ use std::{
 const TILE_WIDTH: f64 = 104.0;
 const TILE_HEIGHT: f64 = 82.0;
 
+fn tile_size(zoom: f64) -> Point {
+    Point::new(
+        ((TILE_WIDTH - 8.0) * zoom).max(16.0),
+        ((TILE_HEIGHT - 8.0) * zoom).max(16.0),
+    )
+}
+
 fn free_tile_positions(layout: &Layout, center: Point) -> impl Iterator<Item = Point> + use<> {
     let width = TILE_WIDTH.max(16.0 / layout.zoom);
     let height = TILE_HEIGHT.max(16.0 / layout.zoom);
     let step = Point::new(width + 12.0, height + 12.0);
-    let mut blocked = HashSet::from([(0, 0)]);
+    let mut blocked = HashSet::new();
     let mut reserve = |position: Point, occupied_width: f64, occupied_height: f64| {
         let offset = position.minus(center);
         let half_width = (width + occupied_width) / 2.0 + 6.0;
@@ -55,8 +62,8 @@ fn free_tile_positions(layout: &Layout, center: Point) -> impl Iterator<Item = P
             NOTE_HEIGHT,
         );
     }
-    (1_i32..)
-        .flat_map(|ring| {
+    std::iter::once((0, 0))
+        .chain((1_i32..).flat_map(|ring| {
             (0..ring).chain(-ring..0).flat_map(move |offset| {
                 [
                     (ring, offset),
@@ -65,7 +72,7 @@ fn free_tile_positions(layout: &Layout, center: Point) -> impl Iterator<Item = P
                     (offset, -ring),
                 ]
             })
-        })
+        }))
         .filter(move |cell| !blocked.contains(cell))
         .map(move |(x, y)| center.plus(Point::new(f64::from(x) * step.x, f64::from(y) * step.y)))
 }
@@ -106,7 +113,7 @@ mod tests {
 }
 
 impl Window {
-    pub(super) fn place_extracted_files(
+    pub(super) fn place_files_near(
         &self,
         folder: &gio::File,
         anchor: Point,
@@ -139,7 +146,7 @@ impl Window {
             );
         };
         if self.current().equal(folder) {
-            // A listing started during extraction may still be missing some of the outputs.
+            // A listing started before copying finished may still be missing some of the files.
             self.cancel_reload();
             place(
                 &mut self.layout.borrow_mut(),
@@ -174,6 +181,7 @@ pub struct Canvas {
     backdrop: gtk::DrawingArea,
     fixed: gtk::Fixed,
     notes: Notes,
+    rubber_layer: gtk::Fixed,
     rubber: gtk::Box,
     rubber_presence: motion::Presence,
     fit: gtk::Button,
@@ -221,7 +229,7 @@ struct Flight {
 
 enum Motion {
     Pan(Point),
-    Select(Point),
+    Select,
     Items {
         anchor: String,
         original: Vec<(String, Point)>,
@@ -243,12 +251,13 @@ impl Canvas {
         fixed.set_can_target(false);
         root.add_overlay(&fixed);
         root.set_clip_overlay(&fixed, true);
+        let rubber_layer = motion::layer(&root);
         let rubber = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         rubber.set_can_target(false);
         rubber.add_css_class("rubberband");
         rubber.set_visible(false);
         let rubber_presence = motion::Presence::decoration(&rubber);
-        fixed.put(&rubber, 0.0, 0.0);
+        rubber_layer.put(&rubber, 0.0, 0.0);
         let notes = Notes::attach(&root);
         let fit = icon_button("zoom-fit-best-symbolic", &tr("Show all canvas items"));
         fit.add_css_class("osd");
@@ -262,6 +271,7 @@ impl Canvas {
             backdrop,
             fixed,
             notes,
+            rubber_layer,
             rubber,
             rubber_presence,
             fit,
@@ -353,20 +363,59 @@ impl Canvas {
         });
         self.root.add_controller(scroll);
 
+        let pinch = gtk::GestureZoom::new();
+        let state = weak.clone();
+        let last_scale = Rc::new(Cell::new(1.0));
+        let initial_scale = last_scale.clone();
+        pinch.connect_begin(move |_, _| {
+            initial_scale.set(1.0);
+            if let Some(state) = state.upgrade() {
+                state.interrupt_camera();
+            }
+        });
+        let state = weak.clone();
+        pinch.connect_scale_changed(move |pinch, scale| {
+            let (Some(state), Some((x, y))) = (state.upgrade(), pinch.bounding_box_center()) else {
+                return;
+            };
+            if !scale.is_finite() || scale <= 0.0 {
+                return;
+            }
+            pinch.set_state(gtk::EventSequenceState::Claimed);
+            let factor = scale / last_scale.replace(scale);
+            let mut layout = state.layout.borrow_mut();
+            let zoom = layout.zoom * factor;
+            layout.zoom_at(Point::new(x, y), zoom);
+            drop(layout);
+            state.draw_canvas();
+            state.schedule_save();
+        });
+        self.root.add_controller(pinch);
+
         let drag = gtk::GestureDrag::new();
-        drag.set_button(1);
+        drag.set_button(0);
+        let claimed = Rc::new(Cell::new(false));
+        let reset_claimed = claimed.clone();
         let state = weak.clone();
         drag.connect_drag_begin(move |drag, x, y| {
+            reset_claimed.set(false);
+            let button = drag.current_button();
+            if button != 1 && button != 2 {
+                drag.set_state(gtk::EventSequenceState::Denied);
+                return;
+            }
             if let Some(state) = state.upgrade() {
-                state.begin_canvas_drag(Point::new(x, y), drag.current_event_state());
+                state.begin_canvas_drag(Point::new(x, y), drag.current_event_state(), button == 2);
             }
         });
         let state = weak.clone();
         drag.connect_drag_update(move |drag, x, y| {
-            if x.hypot(y) >= 5.0
+            if (claimed.get() || x.hypot(y) >= 5.0)
                 && let Some(state) = state.upgrade()
+                && state.canvas.gesture.borrow().is_some()
             {
                 drag.set_state(gtk::EventSequenceState::Claimed);
+                claimed.set(true);
                 state.update_canvas_drag(Point::new(x, y));
             }
         });
@@ -376,7 +425,38 @@ impl Canvas {
                 state.finish_canvas_drag(state.canvas.drag_origin.get(), Point::new(x, y));
             }
         });
+        let state = weak.clone();
+        drag.connect_cancel(move |_, _| {
+            if let Some(state) = state.upgrade() {
+                state.canvas.cancel_rubberband();
+            }
+        });
         self.backdrop.add_controller(drag);
+
+        let state = weak.clone();
+        let source = drag_source(&self.backdrop, weak.clone(), false, move |source, point| {
+            let state = state.upgrade()?;
+            if !source
+                .current_event_state()
+                .contains(gdk::ModifierType::CONTROL_MASK)
+                || state.in_archive()
+                || state.in_trash()
+                || state.canvas.gesture.borrow().is_some()
+            {
+                return None;
+            }
+            let uri = state.canvas_item_at(point)?;
+            let entry = state.canvas.entry(&uri)?;
+            let files = state.context_files(&entry, true);
+            Some((
+                Payload {
+                    entry,
+                    from_folder: None,
+                },
+                files,
+            ))
+        });
+        self.backdrop.add_controller(source);
 
         let menu = gtk::GestureClick::new();
         menu.set_button(3);
@@ -534,6 +614,24 @@ impl Canvas {
             .replace(self.nodes.borrow().keys().cloned().collect());
     }
 
+    fn cancel_rubberband(&self) -> bool {
+        if matches!(*self.gesture.borrow(), Some(Motion::Select)) {
+            self.gesture.take();
+            self.rubber_presence.show(&self.root, false);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn clear_selection(&self) -> bool {
+        let active = self.cancel_rubberband();
+        if active || !self.selected.borrow().is_empty() {
+            self.selected.borrow_mut().clear();
+            return true;
+        }
+        false
+    }
+
     pub(super) fn mark_cut(&self, clipboard: &super::clipboard::FileClipboard) {
         for (uri, item) in self.nodes.borrow().iter() {
             let cut = clipboard.is_cut(uri);
@@ -550,15 +648,16 @@ impl Canvas {
     }
 
     pub fn match_item(&self, layout: &Layout, screen: Point) -> Option<String> {
-        let world = layout.world(screen);
+        let half = tile_size(layout.zoom).scale(0.5);
         self.nodes
             .borrow()
             .keys()
             .rev()
             .find(|uri| {
-                let offset = world.minus(layout.positions[*uri]);
-                offset.x.abs() <= (TILE_WIDTH / 2.0).max(8.0 / layout.zoom)
-                    && offset.y.abs() <= (TILE_HEIGHT / 2.0).max(8.0 / layout.zoom)
+                layout.positions.get(*uri).is_some_and(|position| {
+                    let offset = screen.minus(layout.screen(*position));
+                    offset.x.abs() <= half.x && offset.y.abs() <= half.y
+                })
             })
             .cloned()
     }
@@ -577,8 +676,10 @@ impl Canvas {
         self.notes.draw(layout, width, height);
         let selected = self.selected.borrow();
         let lifted = self.lifted.borrow();
-        let tile_width = (TILE_WIDTH * layout.zoom).max(16.0);
-        let tile_height = (TILE_HEIGHT * layout.zoom).max(16.0);
+        let Point {
+            x: tile_width,
+            y: tile_height,
+        } = tile_size(layout.zoom);
         for (uri, item) in self.nodes.borrow().iter() {
             let widget = &item.widget;
             let Some(point) = layout.positions.get(uri) else {
@@ -650,24 +751,26 @@ impl Window {
                 state.set_canvas_open(open);
             }
         });
+        let drop = gtk::DropTarget::new(glib::BoxedAnyObject::static_type(), gdk::DragAction::COPY);
         let weak = self.weak.clone();
-        let drop = gtk::DropTarget::new(glib::BoxedAnyObject::static_type(), gdk::DragAction::MOVE);
+        drop.connect_accept(move |_, drop| {
+            weak.upgrade().is_some_and(|state| {
+                local_drag(drop)
+                    .is_some_and(|drag| drag.placement && drag.origin.ptr_eq(&state.weak))
+            })
+        });
         drop.set_preload(true);
+        let weak = self.weak.clone();
         drop.connect_motion(move |drop, x, _| {
             let Some(state) = weak.upgrade() else {
                 return gdk::DragAction::empty();
             };
-            let payload = drop
-                .value()
-                .and_then(|value| value.get::<glib::BoxedAnyObject>().ok());
-            let folder = payload
-                .as_ref()
-                .is_some_and(|payload| payload.borrow::<Payload>().entry.is_folder());
+            let folder = local_drag_payload(drop).is_some_and(|payload| payload.entry.is_folder());
             let open = state.layout.borrow().open;
             let edge = !open && folder && x <= 30.0;
             state.drop_presence.show(&state.body, edge);
             if edge || (open && x <= f64::from(state.canvas.root.width())) {
-                gdk::DragAction::MOVE
+                gdk::DragAction::COPY
             } else {
                 gdk::DragAction::empty()
             }
@@ -680,12 +783,10 @@ impl Window {
         });
         let weak = self.weak.clone();
         drop.connect_drop(move |_, value, x, y| {
-            let (Some(state), Ok(object)) = (weak.upgrade(), value.get::<glib::BoxedAnyObject>())
-            else {
+            let (Some(state), Some(payload)) = (weak.upgrade(), drag_payload(value)) else {
                 return false;
             };
             state.drop_presence.show(&state.body, false);
-            let payload = object.borrow::<Payload>();
             let open = state.layout.borrow().open;
             if !open {
                 if x > 30.0 || !payload.entry.is_folder() || payload.from_folder.is_some() {
@@ -698,6 +799,20 @@ impl Window {
             state.drop_payload(&payload, Point::new(x, y))
         });
         self.body.add_controller(drop);
+        self.panel
+            .add_controller(self.file_drop_target(|state, _| Some((state.current(), None))));
+        self.canvas
+            .root
+            .add_controller(self.file_drop_target(|state, screen| {
+                let folder = state
+                    .canvas_item_at(screen)
+                    .and_then(|uri| state.canvas.entry(&uri))
+                    .filter(Entry::is_folder);
+                Some(match folder {
+                    Some(entry) => (entry.file, None),
+                    None => (state.current(), Some(state.layout.borrow().world(screen))),
+                })
+            }));
     }
 
     fn drop_payload(&self, payload: &Payload, screen: Point) -> bool {
@@ -954,19 +1069,34 @@ impl Window {
         self.move_camera(camera, zoom);
     }
 
-    fn begin_canvas_drag(&self, start: Point, modifiers: gdk::ModifierType) {
+    fn canvas_item_at(&self, screen: Point) -> Option<String> {
+        let layout = self.layout.borrow();
+        if self.canvas.notes.hit(&layout, screen).is_some() {
+            return None;
+        }
+        self.canvas.match_item(&layout, screen)
+    }
+
+    fn begin_canvas_drag(&self, start: Point, modifiers: gdk::ModifierType, pan: bool) {
         self.interrupt_camera();
         self.canvas.backdrop.grab_focus();
         self.canvas.drag_origin.set(start);
         self.canvas.stopped_click.set(false);
-        let clicked = {
-            let layout = self.layout.borrow();
-            if self.canvas.notes.hit(&layout, start).is_some() {
-                None
-            } else {
-                self.canvas.match_item(&layout, start)
-            }
-        };
+        if pan {
+            self.canvas
+                .gesture
+                .replace(Some(Motion::Pan(self.layout.borrow().camera)));
+            return;
+        }
+        let clicked = self.canvas_item_at(start);
+        if clicked.is_some()
+            && modifiers.contains(gdk::ModifierType::CONTROL_MASK)
+            && !self.in_archive()
+            && !self.in_trash()
+        {
+            self.canvas.gesture.take();
+            return;
+        }
         if let Some(flight) = self.canvas.flight.borrow().as_ref()
             && clicked
                 .as_ref()
@@ -991,10 +1121,8 @@ impl Window {
                 vec![(anchor.clone(), layout.positions[&anchor])]
             };
             Motion::Items { anchor, original }
-        } else if modifiers.contains(gdk::ModifierType::SHIFT_MASK) {
-            Motion::Select(start)
         } else {
-            Motion::Pan(layout.camera)
+            Motion::Select
         };
         self.canvas.gesture.replace(Some(motion));
     }
@@ -1051,24 +1179,33 @@ impl Window {
                     .flatten();
                 self.canvas.target.replace(hit);
             }
-            Some(Motion::Select(start)) => {
+            Some(Motion::Select) => {
+                let start = self.canvas.drag_origin.get();
                 let end = start.plus(offset);
                 let low = Point::new(start.x.min(end.x), start.y.min(end.y));
                 let high = Point::new(start.x.max(end.x), start.y.max(end.y));
                 let size = high.minus(low);
-                self.canvas.fixed.move_(&self.canvas.rubber, low.x, low.y);
+                self.canvas
+                    .rubber_layer
+                    .move_(&self.canvas.rubber, low.x, low.y);
                 self.canvas
                     .rubber
                     .set_size_request(size.x as i32, size.y as i32);
                 self.canvas.rubber_presence.show(&self.canvas.root, true);
+                let half = tile_size(layout.zoom).scale(0.5);
                 self.canvas.selected.replace(
                     self.canvas
                         .nodes
                         .borrow()
                         .keys()
                         .filter(|uri| {
-                            let p = layout.screen(layout.positions[*uri]);
-                            p.x >= low.x && p.y >= low.y && p.x <= high.x && p.y <= high.y
+                            layout.positions.get(*uri).is_some_and(|position| {
+                                let p = layout.screen(*position);
+                                p.x + half.x > low.x
+                                    && p.x - half.x < high.x
+                                    && p.y + half.y > low.y
+                                    && p.y - half.y < high.y
+                            })
                         })
                         .cloned()
                         .collect(),
@@ -1390,35 +1527,60 @@ impl Window {
     }
 }
 
-pub(super) fn local_drag_payload(target: &gtk::DropTarget) -> Option<Payload> {
-    let value = target
-        .current_drop()?
+#[derive(Clone)]
+pub(super) struct LocalDrag {
+    pub(super) origin: Weak<Window>,
+    payload: Payload,
+    placement: bool,
+}
+
+pub(super) fn local_drag(drop: &gdk::Drop) -> Option<LocalDrag> {
+    let value = drop
         .drag()?
         .content()
         .value(glib::BoxedAnyObject::static_type())
         .ok()?;
-    let object = value.get::<glib::BoxedAnyObject>().ok()?;
-    let payload = object.borrow::<Payload>().clone();
-    Some(payload)
+    local_drag_from_value(&value)
 }
 
-pub fn drag_source(
-    row: &gtk::Box,
-    get_payload: impl Fn() -> Option<Payload> + 'static,
+fn local_drag_from_value(value: &glib::Value) -> Option<LocalDrag> {
+    let object = value.get::<glib::BoxedAnyObject>().ok()?;
+    let drag = object.try_borrow::<LocalDrag>().ok()?.clone();
+    Some(drag)
+}
+
+pub(super) fn local_drag_payload(target: &gtk::DropTarget) -> Option<Payload> {
+    Some(local_drag(&target.current_drop()?)?.payload)
+}
+
+pub(super) fn drag_payload(value: &glib::Value) -> Option<Payload> {
+    Some(local_drag_from_value(value)?.payload)
+}
+
+pub(super) fn drag_source(
+    widget: &impl IsA<gtk::Widget>,
+    origin: Weak<Window>,
+    placement: bool,
+    prepare: impl Fn(&gtk::DragSource, Point) -> Option<(Payload, Vec<gio::File>)> + 'static,
 ) -> gtk::DragSource {
     let source = gtk::DragSource::new();
-    source.set_actions(gdk::DragAction::COPY | gdk::DragAction::MOVE);
+    source.set_actions(gdk::DragAction::COPY);
+    let row = widget.upcast_ref::<gtk::Widget>();
     let weak = row.downgrade();
-    source.connect_prepare(move |source, _, _| {
-        let payload = get_payload()?;
+    source.connect_prepare(move |source, x, y| {
+        let (payload, files) = prepare(source, Point::new(x, y))?;
         if let Some(row) = weak.upgrade() {
             let picture = super::rounded_icons::drag_icon(&row, &payload.entry.icon(), 42);
             source.set_icon(Some(&picture), 21, 21);
         }
-        let file_list = gdk::FileList::from_array(std::slice::from_ref(&payload.entry.file));
+        let local = LocalDrag {
+            origin: origin.clone(),
+            payload,
+            placement,
+        };
         Some(gdk::ContentProvider::new_union(&[
-            gdk::ContentProvider::for_value(&glib::BoxedAnyObject::new(payload).to_value()),
-            gdk::ContentProvider::for_value(&file_list.to_value()),
+            gdk::ContentProvider::for_value(&glib::BoxedAnyObject::new(local).to_value()),
+            super::file_drag::file_content(&files),
         ]))
     });
     let weak = row.downgrade();

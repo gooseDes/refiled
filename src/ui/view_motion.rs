@@ -12,23 +12,15 @@ const SWITCH_SECONDS: f64 = 0.22;
 const OPEN_SECONDS: f64 = 0.24;
 const REFLOW_SECONDS: f64 = 0.17;
 const MAX_DELAY: f64 = 0.038;
-const MAX_SPRITE_ITEMS: usize = 48;
 
 mod surface {
-    use gtk::{glib, graphene, gsk, prelude::*, subclass::prelude::*};
+    use super::Frame;
+    use gtk::{glib, subclass::prelude::*};
     use std::cell::RefCell;
-
-    pub(super) struct Sprite {
-        pub node: gsk::RenderNode,
-        pub x: f32,
-        pub y: f32,
-        pub scale: f32,
-        pub opacity: f64,
-    }
 
     #[derive(Default)]
     pub struct Surface {
-        pub(super) frame: RefCell<Vec<Sprite>>,
+        pub(super) frame: RefCell<Option<Frame>>,
     }
 
     #[glib::object_subclass]
@@ -42,18 +34,8 @@ mod surface {
 
     impl WidgetImpl for Surface {
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
-            for sprite in &*self.frame.borrow() {
-                snapshot.save();
-                snapshot.translate(&graphene::Point::new(sprite.x, sprite.y));
-                snapshot.scale(sprite.scale, sprite.scale);
-                if sprite.opacity < 1.0 {
-                    snapshot.push_opacity(sprite.opacity);
-                }
-                snapshot.append_node(&sprite.node);
-                if sprite.opacity < 1.0 {
-                    snapshot.pop();
-                }
-                snapshot.restore();
+            if let Some(frame) = self.frame.borrow().as_ref() {
+                frame.snapshot(snapshot);
             }
         }
     }
@@ -73,12 +55,9 @@ impl FlightSurface {
         surface
     }
 
-    fn paint(&self, fill: impl FnOnce(&mut Vec<surface::Sprite>)) {
+    fn set_frame(&self, frame: Option<Frame>) {
         use gtk::subclass::prelude::ObjectSubclassIsExt;
-        let mut sprites = self.imp().frame.borrow_mut();
-        sprites.clear();
-        fill(&mut sprites);
-        drop(sprites);
+        self.imp().frame.replace(frame);
         self.queue_draw();
     }
 }
@@ -90,6 +69,10 @@ struct Placement {
 }
 
 impl Placement {
+    fn label_offset(self) -> Point {
+        self.label.minus(self.icon.center)
+    }
+
     fn moved_from(self, previous: Self) -> bool {
         self.icon.center.minus(previous.icon.center).length() > 1.0
             || self.label.minus(previous.label).length() > 1.0
@@ -117,7 +100,10 @@ pub(super) struct GridLayout {
 enum Scene {
     Folder(Point),
     Switch(HashMap<String, Placement>),
-    Reflow(HashMap<String, Placement>),
+    Reflow {
+        targets: Vec<(String, VisibleCell, Placement)>,
+        previous_cells: Vec<MovingCell>,
+    },
     Refresh {
         origins: HashMap<String, Placement>,
         before: HashSet<glib::GString>,
@@ -126,18 +112,25 @@ enum Scene {
 
 struct MovingCell {
     uri: String,
-    current: Cell<Placement>,
     icon: gtk::Image,
     label: Option<gtk::Label>,
     detail: Option<gtk::Widget>,
     icon_node: gsk::RenderNode,
     icon_half_size: Point,
+    label_size: (i32, i32),
+    grouped: bool,
     label_node: Option<gsk::RenderNode>,
-    from: Placement,
-    to: Placement,
+    path: FlightPath,
     delay: f64,
     fade_in: bool,
     landed: Cell<bool>,
+}
+
+struct Frame {
+    cells: Rc<RefCell<Vec<MovingCell>>>,
+    elapsed: f64,
+    duration: f64,
+    opening: bool,
 }
 
 struct Stage {
@@ -145,7 +138,10 @@ struct Stage {
     surface: FlightSurface,
     viewport: gtk::Widget,
     previous: RefCell<Option<gtk::Picture>>,
-    cells: RefCell<Vec<MovingCell>>,
+    cells: Rc<RefCell<Vec<MovingCell>>>,
+    elapsed: Cell<f64>,
+    duration: f64,
+    opening: bool,
 }
 
 pub(super) struct Transition {
@@ -160,136 +156,119 @@ impl Stage {
         }
     }
 
-    fn prepare(&self, window: &Window, scene: &Scene) {
+    fn prepare(&self, window: &Window, scene: Scene) {
         let mut cells = self.cells.borrow_mut();
-        let mut visible: Vec<_> = window.visible_cells().into_iter().collect();
-        visible.sort_by_key(|(_, cell)| cell.position);
-        for (uri, target) in visible {
-            if cells.len() >= MAX_SPRITE_ITEMS {
-                break;
-            }
-            let to = target.placement;
-            let (from, delay, fade_in) = match scene {
-                Scene::Switch(origins) | Scene::Reflow(origins) => match origins.get(&uri) {
-                    Some(source) if to.moved_from(*source) => (*source, 0.0, false),
-                    _ => continue,
-                },
-                Scene::Refresh { origins, before } => {
-                    if let Some(source) = origins.get(&uri).filter(|source| to.moved_from(**source))
-                    {
-                        (*source, 0.0, false)
-                    } else if !before.contains(uri.as_str()) {
-                        let offset = Point::new(0.0, 15.0);
-                        (
-                            Placement {
-                                icon: IconPose {
-                                    center: to.icon.center.plus(offset),
-                                    size: to.icon.size * 0.85,
-                                },
-                                label: to.label.plus(offset),
-                            },
-                            0.0,
-                            true,
-                        )
-                    } else {
+        match scene {
+            Scene::Reflow {
+                targets,
+                previous_cells,
+            } => {
+                let mut reusable = HashMap::new();
+                let mut previous: HashMap<_, _> = previous_cells
+                    .into_iter()
+                    .map(|cell| (cell.uri.clone(), cell))
+                    .collect();
+                for (uri, target, from) in &targets {
+                    let Some(mut cell) = previous.remove(uri) else {
                         continue;
+                    };
+                    let path = FlightPath::new(*from, target.placement, false);
+                    if cell.can_retarget(target, &path) {
+                        cell.path = path;
+                        cell.delay = 0.0;
+                        cell.fade_in = false;
+                        reusable.insert(uri, cell);
+                    } else {
+                        cell.reveal();
                     }
                 }
-                Scene::Folder(origin) => {
-                    let delay = to.icon.center.minus(*origin).length() / 15_000.0;
-                    (
-                        Placement {
-                            icon: IconPose {
-                                center: *origin,
-                                size: 10.0,
-                            },
-                            label: origin.plus(Point::new(0.0, 8.0)),
-                        },
-                        delay.min(MAX_DELAY),
-                        false,
-                    )
+                for cell in previous.into_values() {
+                    cell.reveal();
                 }
-            };
-            let Some(icon_node) = snapshot_cell_part(&target.row, &target.icon) else {
-                continue;
-            };
-            let label_node = snapshot_cell_part(&target.row, &target.label);
-            let icon_half_size = Point::new(
-                f64::from(target.icon.width()) * 0.5,
-                f64::from(target.icon.height()) * 0.5,
-            );
-            let detail = target.label.next_sibling();
-            target.icon.set_opacity(0.0);
-            if label_node.is_some() {
-                target.label.set_opacity(0.0);
+                for (uri, target, from) in &targets {
+                    cells.extend(reusable.remove(uri).or_else(|| {
+                        MovingCell::capture(uri.clone(), target, *from, 0.0, false, false)
+                    }));
+                }
             }
-            if let Some(detail) = &detail {
-                detail.set_opacity(0.0);
+            scene => {
+                let mut visible: Vec<_> = window.visible_cells().into_iter().collect();
+                visible.sort_unstable_by_key(|(_, cell)| cell.position);
+                for (uri, target) in visible {
+                    let to = target.placement;
+                    let (from, delay, fade_in) = match &scene {
+                        Scene::Switch(origins) => match origins.get(&uri) {
+                            Some(source) if to.moved_from(*source) => (*source, 0.0, false),
+                            _ => continue,
+                        },
+                        Scene::Refresh { origins, before } => {
+                            if let Some(source) =
+                                origins.get(&uri).filter(|source| to.moved_from(**source))
+                            {
+                                (*source, 0.0, false)
+                            } else if !before.contains(uri.as_str()) {
+                                let offset = Point::new(0.0, 15.0);
+                                (
+                                    Placement {
+                                        icon: IconPose {
+                                            center: to.icon.center.plus(offset),
+                                            size: to.icon.size * 0.85,
+                                        },
+                                        label: to.label.plus(offset),
+                                    },
+                                    0.0,
+                                    true,
+                                )
+                            } else {
+                                continue;
+                            }
+                        }
+                        Scene::Folder(origin) => {
+                            let delay = to.icon.center.minus(*origin).length() / 15_000.0;
+                            (
+                                Placement {
+                                    icon: IconPose {
+                                        center: *origin,
+                                        size: 10.0,
+                                    },
+                                    label: origin.plus(Point::new(0.0, 8.0)),
+                                },
+                                delay.min(MAX_DELAY),
+                                false,
+                            )
+                        }
+                        Scene::Reflow { .. } => unreachable!(),
+                    };
+                    cells.extend(MovingCell::capture(
+                        uri,
+                        &target,
+                        from,
+                        delay,
+                        fade_in,
+                        self.opening,
+                    ));
+                }
             }
-            cells.push(MovingCell {
-                uri,
-                current: Cell::new(from),
-                icon: target.icon,
-                label: label_node.as_ref().map(|_| target.label),
-                detail,
-                icon_node,
-                icon_half_size,
-                label_node,
-                from,
-                to,
-                delay,
-                fade_in,
-                landed: Cell::new(false),
-            });
         }
         self.viewport.set_opacity(1.0);
         self.remove_previous();
     }
 
-    fn draw(&self, elapsed: f64, duration: f64, opening: bool) {
-        let cells = self.cells.borrow();
-        self.surface.paint(|sprites| {
-            for cell in &*cells {
-                if cell.landed.get() {
-                    continue;
-                }
-                let t = ((elapsed - cell.delay) / duration).clamp(0.0, 1.0);
-                let placement = flight_pose(cell.from, cell.to, t, opening);
-                cell.current.set(placement);
-                if t >= 1.0 {
+    fn draw(&self, elapsed: f64) {
+        self.elapsed.set(elapsed);
+        if elapsed >= self.duration {
+            for cell in &*self.cells.borrow() {
+                if elapsed >= self.duration + cell.delay {
                     cell.reveal();
-                    continue;
-                }
-                let scale = placement.icon.size / cell.to.icon.size;
-                let top_left = placement
-                    .icon
-                    .center
-                    .minus(cell.icon_half_size.scale(scale));
-                let reveal = if cell.fade_in {
-                    (t * 2.5).min(1.0)
-                } else if opening {
-                    (0.38 + t * 4.0).min(1.0)
-                } else {
-                    1.0
-                };
-                sprites.push(surface::Sprite {
-                    node: cell.icon_node.clone(),
-                    x: top_left.x as f32,
-                    y: top_left.y as f32,
-                    scale: scale as f32,
-                    opacity: reveal,
-                });
-                if let Some(node) = &cell.label_node {
-                    sprites.push(surface::Sprite {
-                        node: node.clone(),
-                        x: placement.label.x as f32,
-                        y: placement.label.y as f32,
-                        scale: 1.0,
-                        opacity: if opening { (t * 2.6).min(1.0) } else { reveal },
-                    });
                 }
             }
-        });
+        }
+        self.surface.set_frame(Some(Frame {
+            cells: self.cells.clone(),
+            elapsed,
+            duration: self.duration,
+            opening: self.opening,
+        }));
     }
 
     fn finish(&self) {
@@ -298,11 +277,79 @@ impl Stage {
         for cell in self.cells.take() {
             cell.reveal();
         }
-        self.surface.paint(|_| {});
+        self.surface.set_frame(None);
     }
 }
 
 impl MovingCell {
+    fn capture(
+        uri: String,
+        target: &VisibleCell,
+        from: Placement,
+        delay: f64,
+        fade_in: bool,
+        opening: bool,
+    ) -> Option<Self> {
+        let path = FlightPath::new(from, target.placement, opening);
+        // An icon and its label can share a render node when both only translate.
+        let grouped = !opening && path.is_translation();
+        let icon_node = if grouped {
+            snapshot_cell_parts(&target.row, &target.icon, Some(&target.label))?
+        } else {
+            snapshot_cell_parts(&target.row, &target.icon, None)?
+        };
+        let label_node = if grouped {
+            None
+        } else {
+            snapshot_cell_parts(&target.row, &target.label, None)
+        };
+        let icon_half_size = icon_half_size(&target.icon);
+        let label_size = (target.label.width(), target.label.height());
+        let detail = target.label.next_sibling();
+        target.icon.set_opacity(0.0);
+        let label = (grouped || label_node.is_some()).then(|| target.label.clone());
+        if let Some(label) = &label {
+            label.set_opacity(0.0);
+        }
+        if let Some(detail) = &detail {
+            detail.set_opacity(0.0);
+        }
+        Some(Self {
+            uri,
+            icon: target.icon.clone(),
+            label,
+            detail,
+            icon_node,
+            icon_half_size,
+            label_size,
+            grouped,
+            label_node,
+            path,
+            delay,
+            fade_in,
+            landed: Cell::new(false),
+        })
+    }
+
+    fn can_retarget(&self, target: &VisibleCell, path: &FlightPath) -> bool {
+        // During resize the allocation may move while the captured contents stay identical.
+        self.grouped
+            && !self.landed.get()
+            && self.icon == target.icon
+            && target.icon.opacity() == 0.0
+            && self.label.as_ref() == Some(&target.label)
+            && target.label.opacity() == 0.0
+            && self.icon_half_size == icon_half_size(&target.icon)
+            && self.label_size == (target.label.width(), target.label.height())
+            && self.path.to.icon.size == path.to.icon.size
+            && self.path.to.label_offset() == path.to.label_offset()
+            && path.is_translation()
+    }
+
+    fn progress(&self, elapsed: f64, duration: f64) -> f64 {
+        ((elapsed - self.delay) / duration).clamp(0.0, 1.0)
+    }
+
     fn reveal(&self) {
         if self.landed.replace(true) {
             return;
@@ -317,44 +364,139 @@ impl MovingCell {
     }
 }
 
-fn snapshot_cell_part(
+fn icon_half_size(icon: &gtk::Image) -> Point {
+    Point::new(
+        f64::from(icon.width()) * 0.5,
+        f64::from(icon.height()) * 0.5,
+    )
+}
+
+impl Frame {
+    fn snapshot(&self, snapshot: &gtk::Snapshot) {
+        for cell in &*self.cells.borrow() {
+            if cell.landed.get() {
+                continue;
+            }
+            let t = cell.progress(self.elapsed, self.duration);
+            let placement = cell.path.pose(t);
+            let scale = placement.icon.size / cell.path.to.icon.size;
+            let top_left = placement
+                .icon
+                .center
+                .minus(cell.icon_half_size.scale(scale));
+            let opacity = if cell.fade_in {
+                (t * 2.5).min(1.0)
+            } else if self.opening {
+                (0.38 + t * 4.0).min(1.0)
+            } else {
+                1.0
+            };
+            append_sprite(snapshot, &cell.icon_node, top_left, scale, opacity);
+            if let Some(node) = &cell.label_node {
+                let opacity = if self.opening {
+                    (t * 2.6).min(1.0)
+                } else {
+                    opacity
+                };
+                append_sprite(snapshot, node, placement.label, 1.0, opacity);
+            }
+        }
+    }
+}
+
+fn append_sprite(
+    snapshot: &gtk::Snapshot,
+    node: &gsk::RenderNode,
+    position: Point,
+    scale: f64,
+    opacity: f64,
+) {
+    if opacity <= 0.0 {
+        return;
+    }
+    snapshot.save();
+    snapshot.translate(&graphene::Point::new(position.x as f32, position.y as f32));
+    if scale != 1.0 {
+        snapshot.scale(scale as f32, scale as f32);
+    }
+    if opacity < 1.0 {
+        snapshot.push_opacity(opacity);
+    }
+    snapshot.append_node(node);
+    if opacity < 1.0 {
+        snapshot.pop();
+    }
+    snapshot.restore();
+}
+
+fn snapshot_cell_parts(
     parent: &gtk::Widget,
     part: &impl IsA<gtk::Widget>,
+    label: Option<&gtk::Label>,
 ) -> Option<gsk::RenderNode> {
     let origin = part.compute_point(parent, &graphene::Point::zero())?;
     let snapshot = gtk::Snapshot::new();
     snapshot.translate(&graphene::Point::new(-origin.x(), -origin.y()));
     parent.snapshot_child(part, &snapshot);
+    if let Some(label) = label {
+        parent.snapshot_child(label, &snapshot);
+    }
     snapshot.to_node()
 }
 
-fn flight_pose(from: Placement, to: Placement, t: f64, opening: bool) -> Placement {
-    if t >= 1.0 {
-        return to;
-    }
-    let delta = to.icon.center.minus(from.icon.center);
-    let distance = delta.length();
-    let direction = delta.scale(distance.max(1.0).recip());
-    let normal = if opening {
-        Point::new(direction.y * 0.6, -0.8)
-    } else {
-        let normal = Point::new(direction.y, -direction.x);
-        let flip = if direction.x.abs() < 0.28 {
-            normal.x < 0.0
+struct FlightPath {
+    from: Placement,
+    to: Placement,
+    arc: Point,
+}
+
+impl FlightPath {
+    fn new(from: Placement, to: Placement, opening: bool) -> Self {
+        let delta = to.icon.center.minus(from.icon.center);
+        let distance = delta.length();
+        let direction = delta.scale(distance.max(1.0).recip());
+        let normal = if opening {
+            Point::new(direction.y * 0.6, -0.8)
         } else {
-            normal.y > 0.0
+            let normal = Point::new(direction.y, -direction.x);
+            let flip = if direction.x.abs() < 0.28 {
+                normal.x < 0.0
+            } else {
+                normal.y > 0.0
+            };
+            if flip { normal.scale(-1.0) } else { normal }
         };
-        if flip { normal.scale(-1.0) } else { normal }
-    };
-    // The arc shares the ease-out of the path and reaches zero velocity at the cell.
-    let eased = 1.0 - (1.0 - t).powi(3);
-    let bow = normal.scale(4.0 * eased * (1.0 - eased) * (distance * 0.16).min(47.0));
-    Placement {
-        icon: IconPose {
-            center: motion::lerp(from.icon.center, to.icon.center, eased).plus(bow),
-            size: from.icon.size + (to.icon.size - from.icon.size) * eased,
-        },
-        label: motion::lerp(from.label, to.label, eased).plus(bow),
+        Self {
+            from,
+            to,
+            arc: normal.scale(4.0 * (distance * 0.16).min(47.0)),
+        }
+    }
+
+    fn is_translation(&self) -> bool {
+        self.from.icon.size == self.to.icon.size
+            && self
+                .from
+                .label_offset()
+                .minus(self.to.label_offset())
+                .length()
+                < 0.01
+    }
+
+    fn pose(&self, t: f64) -> Placement {
+        if t >= 1.0 {
+            return self.to;
+        }
+        // The arc shares the ease-out of the path and reaches zero velocity at the cell.
+        let eased = 1.0 - (1.0 - t).powi(3);
+        let bow = self.arc.scale(eased * (1.0 - eased));
+        Placement {
+            icon: IconPose {
+                center: motion::lerp(self.from.icon.center, self.to.icon.center, eased).plus(bow),
+                size: self.from.icon.size + (self.to.icon.size - self.from.icon.size) * eased,
+            },
+            label: motion::lerp(self.from.label, self.to.label, eased).plus(bow),
+        }
     }
 }
 
@@ -519,65 +661,95 @@ impl Window {
                 return;
             }
         }
-        let placements = self
-            .visible_cells()
-            .into_iter()
-            .map(|(uri, cell)| (uri, (cell.position, cell.placement)))
-            .collect();
+        let visible = self.visible_cells();
         let current = GridLayout {
             width,
             left: bounds.x(),
             scroll,
             icon_size,
             items,
-            placements,
+            placements: visible
+                .iter()
+                .map(|(uri, cell)| (uri.clone(), (cell.position, cell.placement)))
+                .collect(),
         };
-        let previous = self.grid_layout.replace(Some(current));
-        let Some(previous) = previous else {
+        let Some(previous) = self.grid_layout.replace(Some(current)) else {
             return;
         };
         if viewport.opacity() == 0.0 || !motion::enabled(&self.body) {
             return;
         }
-        let mut origins = {
-            let layouts = self.grid_layout.borrow();
-            let current = layouts.as_ref().unwrap();
-            let resized =
-                previous.width != current.width || (previous.left - current.left).abs() >= 0.5;
-            let scrolled = (previous.scroll - current.scroll).abs() >= 0.5;
-            if scrolled
-                && !resized
-                && !previous.placements.iter().any(|(uri, (old_index, _))| {
-                    current
-                        .placements
-                        .get(uri)
-                        .is_some_and(|(new_index, _)| old_index != new_index)
-                })
-            {
-                return;
-            }
+        let resized = previous.width != width || (previous.left - bounds.x()).abs() >= 0.5;
+        let scrolled = (previous.scroll - scroll).abs() >= 0.5;
+        if scrolled
+            && !resized
+            && !visible.iter().any(|(uri, cell)| {
+                previous
+                    .placements
+                    .get(uri)
+                    .is_some_and(|(index, _)| *index != cell.position)
+            })
+        {
+            return;
+        }
+        if !visible.iter().any(|(uri, cell)| {
             previous
                 .placements
-                .into_iter()
-                .filter_map(|(uri, (_, from))| {
-                    let (_, to) = current.placements.get(&uri)?;
-                    to.moved_from(from).then_some((uri, from))
-                })
-                .collect::<HashMap<_, _>>()
-        };
-        if !origins.is_empty() {
-            self.use_in_flight_positions(&mut origins);
+                .get(uri)
+                .is_some_and(|(_, old)| cell.placement.moved_from(*old))
+        }) {
+            return;
+        }
+        let in_flight = self.in_flight_positions();
+        let mut targets: Vec<_> = visible
+            .into_iter()
+            .filter_map(|(uri, cell)| {
+                let (_, old) = previous.placements.get(&uri)?;
+                let from = in_flight.get(uri.as_str()).copied().unwrap_or(*old);
+                cell.placement.moved_from(from).then_some((uri, cell, from))
+            })
+            .collect();
+        if !targets.is_empty() {
+            targets.sort_unstable_by_key(|(_, cell, _)| cell.position);
+            let previous_cells = self
+                .view_motion
+                .borrow()
+                .as_ref()
+                .map(|transition| transition.stage.cells.take())
+                .unwrap_or_default();
             self.stop_file_motion();
-            self.start_file_motion(Scene::Reflow(origins), None);
+            self.start_file_motion(
+                Scene::Reflow {
+                    targets,
+                    previous_cells,
+                },
+                None,
+            );
         }
     }
 
+    fn in_flight_positions(&self) -> HashMap<String, Placement> {
+        let transition = self.view_motion.borrow();
+        let Some(transition) = transition.as_ref() else {
+            return HashMap::new();
+        };
+        let stage = &transition.stage;
+        stage
+            .cells
+            .borrow()
+            .iter()
+            .filter(|cell| !cell.landed.get())
+            .map(|cell| {
+                let t = cell.progress(stage.elapsed.get(), stage.duration);
+                (cell.uri.clone(), cell.path.pose(t))
+            })
+            .collect()
+    }
+
     fn use_in_flight_positions(&self, origins: &mut HashMap<String, Placement>) {
-        if let Some(transition) = self.view_motion.borrow().as_ref() {
-            for cell in transition.stage.cells.borrow().iter() {
-                if let Some(origin) = origins.get_mut(&cell.uri) {
-                    *origin = cell.current.get();
-                }
+        for (uri, position) in self.in_flight_positions() {
+            if let Some(origin) = origins.get_mut(&uri) {
+                *origin = position;
             }
         }
     }
@@ -637,12 +809,13 @@ impl Window {
             .then(|| self.focus_after_removal(&visible, &current))
             .flatten();
         drop(current);
-        let origins: HashMap<_, _> = visible
+        let mut origins: HashMap<_, _> = visible
             .into_iter()
             .map(|(uri, cell)| (uri, cell.placement))
             .collect();
         let animate = animate && (!origins.is_empty() || current_count > 0);
         let previous_picture = if animate {
+            self.use_in_flight_positions(&mut origins);
             self.freeze_viewport()
         } else {
             None
@@ -843,34 +1016,42 @@ impl Window {
             return;
         };
         let opening = matches!(scene, Scene::Folder(_));
-        let reflow = matches!(scene, Scene::Reflow(_));
+        let reflow = matches!(scene, Scene::Reflow { .. });
         let duration = match scene {
             Scene::Folder(_) => OPEN_SECONDS,
             Scene::Switch(_) => SWITCH_SECONDS,
-            Scene::Reflow(_) | Scene::Refresh { .. } => REFLOW_SECONDS,
+            Scene::Reflow { .. } | Scene::Refresh { .. } => REFLOW_SECONDS,
         };
         let total = duration + if opening { MAX_DELAY } else { 0.0 };
-        if !reflow {
-            viewport.set_opacity(0.0);
-        }
         let stage = Rc::new(Stage {
             layer: self.hero_layer.clone(),
             surface: self.flight_surface.clone(),
             viewport,
             previous: RefCell::new(previous),
-            cells: RefCell::new(Vec::new()),
+            cells: Rc::default(),
+            elapsed: Cell::new(0.0),
+            duration,
+            opening,
         });
-        let initial_time = if reflow {
-            stage.prepare(self, &scene);
-            stage.draw(0.0, duration, false);
-            self.body.frame_clock().map(|clock| clock.frame_time())
+        let (initial_time, pending) = if reflow {
+            stage.prepare(self, scene);
+            if stage.cells.borrow().is_empty() {
+                return;
+            }
+            stage.draw(0.0);
+            (
+                self.body.frame_clock().map(|clock| clock.frame_time()),
+                None,
+            )
         } else {
-            None
+            stage.viewport.set_opacity(0.0);
+            (None, Some(scene))
         };
         let weak = self.weak.clone();
         let painting = stage.clone();
         let awaiting_layout = Cell::new(!reflow);
         let started = Cell::new(initial_time);
+        let pending = Cell::new(pending);
         let tick = self.body.add_tick_callback(move |_, clock| {
             let Some(state) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
@@ -879,15 +1060,14 @@ impl Window {
                 return glib::ControlFlow::Continue;
             }
             let now = clock.frame_time();
-            let start = if let Some(start) = started.get() {
-                start
-            } else {
-                painting.prepare(&state, &scene);
+            if let Some(scene) = pending.take() {
+                painting.prepare(&state, scene);
+            }
+            let start = started.get().unwrap_or_else(|| {
                 started.set(Some(now));
                 now
-            };
+            });
             let elapsed = (now - start) as f64 / 1_000_000.0;
-            painting.draw(elapsed, duration, opening);
             if elapsed >= total
                 || painting.cells.borrow().is_empty()
                 || !motion::enabled(&state.body)
@@ -897,6 +1077,7 @@ impl Window {
                 state.resume_file_listing();
                 glib::ControlFlow::Break
             } else {
+                painting.draw(elapsed);
                 glib::ControlFlow::Continue
             }
         });
@@ -910,6 +1091,38 @@ impl Window {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_translated_cell_preserves_the_icon_to_label_offset() {
+        let from = Placement {
+            icon: IconPose {
+                center: Point::new(210.0, 80.0),
+                size: 48.0,
+            },
+            label: Point::new(190.0, 112.0),
+        };
+        let to = Placement {
+            icon: IconPose {
+                center: Point::new(80.0, 250.0),
+                size: 48.0,
+            },
+            label: Point::new(60.0, 282.0),
+        };
+        let path = FlightPath::new(from, to, false);
+        assert!(path.is_translation());
+        assert!(
+            path.pose(0.3)
+                .label_offset()
+                .minus(to.label_offset())
+                .length()
+                < 0.01
+        );
+        let shifted_label = Placement {
+            label: to.label.plus(Point::new(3.0, 0.0)),
+            ..to
+        };
+        assert!(!FlightPath::new(from, shifted_label, false).is_translation());
+    }
 
     #[test]
     fn hero_arc_reaches_the_exact_destination_without_a_last_frame_jump() {
@@ -928,15 +1141,13 @@ mod tests {
             label: Point::new(600.0, 180.0),
         };
         for (opening, duration) in [(false, SWITCH_SECONDS), (true, OPEN_SECONDS)] {
-            assert_eq!(
-                flight_pose(from, to, 0.0, opening).icon.center,
-                from.icon.center
-            );
-            assert!(flight_pose(from, to, 0.28, opening).icon.center.y < 135.0);
-            let before = flight_pose(from, to, 1.0 - 1.0 / (60.0 * duration), opening);
+            let path = FlightPath::new(from, to, opening);
+            assert_eq!(path.pose(0.0).icon.center, from.icon.center);
+            assert!(path.pose(0.28).icon.center.y < 135.0);
+            let before = path.pose(1.0 - 1.0 / (60.0 * duration));
             assert!(before.icon.center.minus(to.icon.center).length() < 0.3);
             assert!(before.label.minus(to.label).length() < 0.3);
-            let settled = flight_pose(from, to, 1.0, opening);
+            let settled = path.pose(1.0);
             assert_eq!(settled.icon.center, to.icon.center);
             assert_eq!(settled.label, to.label);
             assert_eq!(settled.icon.size, to.icon.size);

@@ -609,7 +609,7 @@ impl Window {
             && !published.is_empty()
         {
             let anchor = self.stored_position(&archive.source).unwrap_or(anchor);
-            self.place_extracted_files(destination, anchor, published);
+            self.place_files_near(destination, anchor, published);
         }
         if result.is_ok() && !cancel.is_cancelled() {
             self.toast(&tr("Archive extracted."));

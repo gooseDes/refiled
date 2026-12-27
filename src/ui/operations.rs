@@ -2,6 +2,7 @@ use super::{
     Window, archive,
     compression::{self, Media},
     conversion::{self, Format},
+    file_drag::DroppedFiles,
     hero::{IconPose, Landing},
 };
 use crate::{
@@ -45,6 +46,11 @@ pub(super) enum Job {
         password: Option<String>,
         action: archive::Action,
     },
+    CopyDrop {
+        source: DroppedFiles,
+        destination: gio::File,
+        anchor: Option<Point>,
+    },
     Paste {
         files: Vec<gio::File>,
         cut: bool,
@@ -68,6 +74,7 @@ impl Window {
                     || self.archive_contains(&change.movement.to)
             }),
             Job::Trash(files) => files.iter().any(|file| self.archive_contains(file)),
+            Job::CopyDrop { destination, .. } => self.archive_contains(destination),
             Job::Paste {
                 files,
                 cut,
@@ -192,6 +199,20 @@ impl Window {
                         }
                     }
                 }
+                Job::CopyDrop {
+                    source:
+                        DroppedFiles {
+                            files,
+                            temporary: _temporary,
+                        },
+                    destination,
+                    anchor,
+                } => {
+                    let copied = state.run_copies(files, &destination, true, &cancel).await;
+                    if let Some(anchor) = anchor.filter(|_| !copied.is_empty()) {
+                        state.place_files_near(&destination, anchor, copied);
+                    }
+                }
                 Job::Paste {
                     files,
                     cut,
@@ -311,7 +332,18 @@ impl Window {
             }
             return;
         }
+        self.run_copies(files, destination, false, cancel).await;
+    }
+
+    async fn run_copies(
+        &self,
+        files: Vec<gio::File>,
+        destination: &gio::File,
+        rename_conflicts: bool,
+        cancel: &gio::Cancellable,
+    ) -> Vec<gio::File> {
         let count = files.len() as f64;
+        let mut copied_files = Vec::new();
         for (index, file) in files.into_iter().enumerate() {
             if cancel.is_cancelled() {
                 break;
@@ -323,19 +355,26 @@ impl Window {
             )));
             self.progress.set_fraction(index as f64 / count);
             let progress = self.progress.clone();
-            let result =
-                super::copy_files::copy(&file, destination, cancel, move |copied, size| {
+            let result = super::copy_files::copy_to(
+                &file,
+                destination,
+                rename_conflicts,
+                cancel,
+                move |copied, size| {
                     if size > 0 {
                         progress.set_fraction(
                             ((index as f64 + copied as f64 / size as f64) / count).clamp(0.0, 1.0),
                         );
                     }
-                })
-                .await;
-            if let Err(error) = result {
-                self.operation_error(&error);
+                },
+            )
+            .await;
+            match result {
+                Ok(file) => copied_files.push(file),
+                Err(error) => self.operation_error(&error),
             }
         }
+        copied_files
     }
 
     async fn run_changes(
@@ -496,7 +535,7 @@ impl Window {
         }
     }
 
-    fn operation_error(&self, error: &glib::Error) {
+    pub(super) fn operation_error(&self, error: &glib::Error) {
         if error.matches(gio::IOErrorEnum::Cancelled) {
             return;
         }

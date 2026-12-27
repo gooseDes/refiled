@@ -9,6 +9,7 @@ mod context;
 mod conversion;
 mod copy_files;
 mod dialog_backdrop;
+mod file_drag;
 mod file_model;
 mod folder_cache;
 mod folder_watch;
@@ -31,6 +32,8 @@ mod scroll;
 mod search;
 mod shortcuts;
 mod sorting;
+mod tab_pages;
+mod tab_strip;
 mod tabs;
 mod typeahead;
 mod view_motion;
@@ -72,6 +75,7 @@ pub struct Window {
     window: glib::WeakRef<adw::ApplicationWindow>,
     weak: Weak<Self>,
     tabs: tabs::Tabs,
+    tab_pages: tab_pages::TabPages,
     entries: RefCell<Vec<Entry>>,
     monitor: RefCell<Option<folder_watch::FolderWatch>>,
     reload_timer: RefCell<Option<glib::SourceId>>,
@@ -253,6 +257,7 @@ impl Window {
         );
         let controls = gtk::WindowControls::new(gtk::PackType::End);
         controls.set_decoration_layout(Some(":minimize,close"));
+        let tabs = tabs::Tabs::new(folder, restore_tabs, &data.borrow());
         let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 7);
         toolbar.add_css_class("file-toolbar");
         toolbar.set_hexpand(true);
@@ -263,6 +268,7 @@ impl Window {
         toolbar.append(&canvas_button);
         toolbar.append(&view_button);
         toolbar.append(&sort_button);
+        toolbar.append(&tabs.add);
         toolbar.append(&controls);
         let header = adw::HeaderBar::builder()
             .show_start_title_buttons(false)
@@ -298,7 +304,6 @@ impl Window {
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
         content.set_hexpand(true);
         content.append(&header);
-        let tabs = tabs::Tabs::new(folder, restore_tabs, &data.borrow());
         content.append(&tabs.bar);
         let search = search::Search::new();
         let archive_notice = adw::Banner::new(&tr("Archive preview. Copy files out to edit them."));
@@ -371,7 +376,8 @@ impl Window {
         let hero_layer = motion::layer(&body);
         let flight_surface = view_motion::FlightSurface::attach(&body);
         let back_swipe = back_swipe::BackSwipe::attach(&body);
-        content.append(&body);
+        let tab_pages = tab_pages::TabPages::new(&body);
+        content.append(&tab_pages.stack);
         let layout = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         layout.append(&sidebar_shell);
         layout.append(&gtk::Separator::new(gtk::Orientation::Vertical));
@@ -387,6 +393,7 @@ impl Window {
             window: window.downgrade(),
             weak: weak.clone(),
             tabs,
+            tab_pages,
             entries: RefCell::new(Vec::new()),
             monitor: RefCell::new(None),
             reload_timer: RefCell::new(None),
@@ -557,6 +564,8 @@ impl Window {
             .build();
         list.set_single_click_activate(false);
         grid.set_single_click_activate(false);
+        views::enable_rubberband(&list);
+        views::enable_rubberband(&grid);
         let pointer = track_pointer_activation(&list);
         let weak = self.weak.clone();
         list.connect_activate(move |_, p| {

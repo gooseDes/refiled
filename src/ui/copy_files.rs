@@ -8,17 +8,6 @@ use std::{
     pin::Pin,
 };
 
-pub(super) async fn copy(
-    source: &gio::File,
-    destination: &gio::File,
-    cancel: &gio::Cancellable,
-    progress: impl Fn(i64, i64) + Clone + 'static,
-) -> Result<(), glib::Error> {
-    copy_to(source, destination, false, cancel, progress)
-        .await
-        .map(|_| ())
-}
-
 pub(super) async fn copy_to(
     source: &gio::File,
     destination: &gio::File,
@@ -287,11 +276,13 @@ mod tests {
             .with_thread_default(|| {
                 context.block_on(async {
                     assert!(
-                        copy(&source, &root.child("alias"), &cancel, |_, _| {})
+                        copy_to(&source, &root.child("alias"), false, &cancel, |_, _| {})
                             .await
                             .is_err()
                     );
-                    copy(&source, &root, &cancel, |_, _| {}).await.unwrap();
+                    copy_to(&source, &root, false, &cancel, |_, _| {})
+                        .await
+                        .unwrap();
                     let destination = path.join("folder (copy)");
                     assert_eq!(
                         fs::read_to_string(destination.join("child/file")).unwrap(),
@@ -299,7 +290,9 @@ mod tests {
                     );
                     assert!(fs::read_link(destination.join("link")).is_ok());
                     fs::write(destination.join("child/file"), "independent").unwrap();
-                    copy(&source, &root, &cancel, |_, _| {}).await.unwrap();
+                    copy_to(&source, &root, false, &cancel, |_, _| {})
+                        .await
+                        .unwrap();
                     assert_eq!(
                         fs::read_to_string(destination.join("child/file")).unwrap(),
                         "independent"
@@ -307,8 +300,14 @@ mod tests {
                     assert!(path.join("folder (copy 2)/child/file").exists());
                     fs::create_dir(path.join("destination")).unwrap();
                     fs::create_dir(path.join("destination/folder")).unwrap();
-                    let result =
-                        copy(&source, &root.child("destination"), &cancel, |_, _| {}).await;
+                    let result = copy_to(
+                        &source,
+                        &root.child("destination"),
+                        false,
+                        &cancel,
+                        |_, _| {},
+                    )
+                    .await;
                     assert!(result.is_err());
                     assert_eq!(
                         path.join("destination/folder").read_dir().unwrap().count(),

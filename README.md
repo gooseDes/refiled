@@ -26,7 +26,7 @@ Refiled then updates with the rest of your system when you run `sudo pacman -Syu
 For a one-time installation, download the Arch package from [GitHub Releases](https://github.com/gooseDes/refiled/releases/latest) and use its filename.
 
 ```sh
-sudo pacman -U ./refiled-bin-0.6.0-1-x86_64.pkg.tar.zst
+sudo pacman -U ./refiled-bin-0.7.0-1-x86_64.pkg.tar.zst
 ```
 
 **Debian 13 (amd64)**
@@ -34,7 +34,7 @@ sudo pacman -U ./refiled-bin-0.6.0-1-x86_64.pkg.tar.zst
 Download the `.deb` from [GitHub Releases](https://github.com/gooseDes/refiled/releases/latest) and use its filename.
 
 ```sh
-sudo apt install ./refiled_0.6.0-1_amd64.deb
+sudo apt install ./refiled_0.7.0-1_amd64.deb
 ```
 
 Launch **Refiled** from the application menu, or run `refiled /path/to/folder`.
@@ -107,10 +107,12 @@ The project uses GTK 4.12+, libadwaita 1.5+, and GLib/GIO 2.72+. On another dist
 | --- | --- |
 | Open the canvas | Use the toolbar toggle, or drop a folder at the left edge of the file pane while the canvas is closed. |
 | Place or unplace an item | Drag it between the canvas and the file pane. |
-| Move the camera | Drag the background. Use Ctrl+scroll to zoom and **Show all canvas items** to fit the layout. |
-| Resize icons or zoom | Use Ctrl+plus, Ctrl+minus, or Ctrl+scroll. In the file pane they resize icons. On the canvas they change the zoom. |
+| Move the camera | Drag the canvas with the middle mouse button. Use **Show all canvas items** to fit the layout. |
+| Resize icons or zoom | Use Ctrl+plus, Ctrl+minus, or Ctrl+scroll. In the file pane they resize icons. On the canvas they change the zoom. You can also pinch on a touchpad to zoom the canvas. |
 | Go back with a touchpad | Swipe horizontally to the right with two fingers. Release when the arrow takes on the accent color, or reverse the swipe to cancel. |
-| Select files | Ctrl+A selects items in the focused pane. On the canvas, Ctrl+click toggles an item and Shift+drag selects a rectangle. |
+| Select files | Drag from a gap between items with the left mouse button to select a rectangle. Ctrl+A selects items in the focused pane, and Esc clears the selection. On the canvas, Ctrl+click toggles an item. |
+| Drag files between applications | Drag selected files from the list or grid, or Ctrl+drag them from the canvas. Drop files from another app into the open folder or onto a folder icon to copy them. |
+| Save a browser image | Drop the image from a web page onto the file pane, a folder icon, or the canvas. |
 | Use the file clipboard | Ctrl+C copies, Ctrl+X marks items to move, and Ctrl+V pastes into the open folder. |
 | Use folder commands | Right-click the background to create a file or folder, open a terminal, paste, or show properties. |
 | Open another window | Press Ctrl+N to open the current folder in a new window. Right-click a folder, archive, or sidebar location to open that location in a new window. |

@@ -105,6 +105,33 @@ window.refiled-window {
   font-weight: 750;
 }
 
+.refiled-window .folder-tab-bar { padding-right: 9px; }
+
+.refiled-window button.folder-tab {
+  border-radius: 15px;
+  background: @m3_surface_container;
+  color: @m3_on_surface_variant;
+}
+
+.refiled-window button.folder-tab:hover {
+  background: @m3_surface_high;
+  color: @m3_on_surface;
+}
+
+.refiled-window button.folder-tab.active {
+  background: @m3_surface_highest;
+  color: @m3_on_surface;
+}
+
+.refiled-window button.folder-tab.active:hover {
+  background: mix(@m3_surface_highest, @m3_on_surface, 0.08);
+}
+
+.refiled-window button.folder-tab-close {
+  border-radius: 999px;
+  color: @m3_on_surface_variant;
+}
+
 .refiled-window .file-pane {
   background-color: @m3_surface_lowest;
   color: @m3_on_surface;
@@ -169,6 +196,7 @@ window.refiled-window {
 
 .refiled-window .canvas-drop-edge,
 .refiled-window .rubberband,
+.refiled-window .file-pane rubberband,
 .refiled-window .return-drop,
 .refiled-window .bookmark-target.bookmark-hover {
   background: alpha(@m3_primary, 0.18);
