@@ -26,7 +26,7 @@ Refiled then updates with the rest of your system when you run `sudo pacman -Syu
 For a one-time installation, download the Arch package from [GitHub Releases](https://github.com/gooseDes/refiled/releases/latest) and use its filename.
 
 ```sh
-sudo pacman -U ./refiled-bin-0.7.0-1-x86_64.pkg.tar.zst
+sudo pacman -U ./refiled-bin-0.7.1-1-x86_64.pkg.tar.zst
 ```
 
 **Debian 13 (amd64)**
@@ -34,7 +34,7 @@ sudo pacman -U ./refiled-bin-0.7.0-1-x86_64.pkg.tar.zst
 Download the `.deb` from [GitHub Releases](https://github.com/gooseDes/refiled/releases/latest) and use its filename.
 
 ```sh
-sudo apt install ./refiled_0.7.0-1_amd64.deb
+sudo apt install ./refiled_0.7.1-1_amd64.deb
 ```
 
 Launch **Refiled** from the application menu, or run `refiled /path/to/folder`.
@@ -147,7 +147,7 @@ Canvas state is stored separately for each folder in `${XDG_DATA_HOME:-~/.local/
 
 Canvas and folder-preview transitions use libadwaita springs. File icons animate between the pointer, canvas, and visible file rows. Refiled follows GTK's system animation preference.
 
-The canvas uses cached system thumbnails when present. It can also display images, video frames, PDF first pages, and embedded audio artwork. Folders and files without thumbnails use their usual icons.
+The canvas uses cached system thumbnails when present. It can also display images, video frames, PDF first pages, and embedded audio artwork. The file list and grid load video thumbnails as the files scroll into view. Folders and files without thumbnails use their usual icons.
 
 Conversion supports common image, video and audio formats, audio extraction, and individual video frames. Image-to-PDF uses the image as a single page. PDF export can render the first page as an image or SVG, or export the whole document as text or PostScript. Install Pandoc (`pandoc-cli` on Arch, `pandoc` on Debian) for additional document and e-book formats or LibreOffice for office documents, spreadsheets and presentations. The menu shows formats supported by the installed tools.
 

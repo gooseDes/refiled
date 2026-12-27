@@ -120,7 +120,7 @@ pub struct Window {
     hero_layer: gtk::Fixed,
     list_icons: motion::IconMap,
     grid_icons: motion::IconMap,
-    grid_previews: views::GridPreviews,
+    file_previews: views::FilePreviews,
     row_updates: views::RowUpdates,
     layout: RefCell<Layout>,
     data: Rc<RefCell<Data>>,
@@ -438,7 +438,7 @@ impl Window {
             hero_layer,
             list_icons: motion::IconMap::default(),
             grid_icons: motion::IconMap::default(),
-            grid_previews: views::GridPreviews::default(),
+            file_previews: views::FilePreviews::default(),
             row_updates: views::RowUpdates::default(),
             layout: RefCell::new(Layout::default()),
             data: data.clone(),
@@ -583,6 +583,7 @@ impl Window {
         self.watch_grid_layout(&grid);
         let add_view = |child: &gtk::Widget, name| {
             let view = scroll::build(child);
+            self.watch_file_previews(&view);
             let motion = scroll::SmoothScroll::attach(&view, &self.data, Some(self.weak.clone()));
             self.file_views.add_named(&view, Some(name));
             motion

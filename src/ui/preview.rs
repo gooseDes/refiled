@@ -33,6 +33,12 @@ pub(super) fn available(entry: &Entry) -> bool {
     entry.file.is_native() && entry.info.file_type() == gio::FileType::Regular
 }
 
+pub(super) fn is_video(entry: &Entry) -> bool {
+    entry
+        .content_type()
+        .is_some_and(|content| content.starts_with("video/"))
+}
+
 pub(super) async fn load(entry: &Entry, canvas: bool) -> Option<pixbuf::Pixbuf> {
     if entry.info.file_type() != gio::FileType::Regular {
         return None;
@@ -58,7 +64,8 @@ pub(super) async fn load(entry: &Entry, canvas: bool) -> Option<pixbuf::Pixbuf> 
     if direct && let Some(preview) = decode_file(entry.file.clone(), size).await {
         return Some(preview);
     }
-    if !canvas {
+    let video = content.starts_with("video/");
+    if !canvas && !video {
         return None;
     }
 
@@ -81,7 +88,7 @@ pub(super) async fn load(entry: &Entry, canvas: bool) -> Option<pixbuf::Pixbuf> 
             .chain([path.as_os_str()])
             .collect(),
         )
-    } else if content.starts_with("video/")
+    } else if video
         || content.starts_with("audio/")
         || (content.starts_with("image/") && entry.info.size() <= MAX_IMAGE_BYTES)
     {
@@ -94,11 +101,7 @@ pub(super) async fn load(entry: &Entry, canvas: bool) -> Option<pixbuf::Pixbuf> 
             "file,pipe",
             "-i",
         ];
-        let stream = if content.starts_with("video/") {
-            "0:V:0"
-        } else {
-            "0:v:0"
-        };
+        let stream = if video { "0:V:0" } else { "0:v:0" };
         let options = [
             "-map",
             stream,

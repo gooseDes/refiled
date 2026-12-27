@@ -1,4 +1,4 @@
-use super::Window;
+use super::{Window, preview};
 use crate::files::Entry;
 use gtk::{gio, glib, prelude::*};
 use std::{
@@ -284,8 +284,8 @@ pub(super) fn bind_file_row(item: &gtk::ListItem, grid: bool, bind_state: &Weak<
     update_cut_icon(&row, &icon, &entry, size, cut);
     label.set_label(&entry.name());
     row.set_tooltip_text(Some(&entry.name()));
-    if grid && !cut {
-        load_preview(item, &object, &icon, &entry, bind_state.clone());
+    if !cut {
+        load_preview(grid, item, &object, &icon, &entry, bind_state);
     }
     if let Some(detail) = label.next_sibling().and_downcast::<gtk::Label>() {
         detail.set_opacity(1.0);
@@ -332,8 +332,8 @@ pub(super) fn refresh_cut_icon(
     };
     let entry = object.borrow::<Entry>();
     update_cut_icon(&row, icon, &entry, icon.pixel_size(), cut);
-    if grid && !cut {
-        load_preview(item, &object, icon, &entry, state);
+    if !cut {
+        load_preview(grid, item, &object, icon, &entry, &state);
     }
 }
 
@@ -367,84 +367,141 @@ pub fn status(label: &str, icon: &str) -> adw::StatusPage {
 }
 
 #[derive(Default)]
-pub(super) struct GridPreviews {
-    queue: RefCell<VecDeque<GridPreview>>,
+pub(super) struct FilePreviews {
+    queue: RefCell<VecDeque<FilePreview>>,
     running: Cell<usize>,
+    scheduled: Cell<bool>,
 }
 
-struct GridPreview {
+struct FilePreview {
     entry: Entry,
     item: glib::WeakRef<gtk::ListItem>,
     object: glib::WeakRef<glib::BoxedAnyObject>,
     icon: glib::WeakRef<gtk::Image>,
+    grid: bool,
+    video: bool,
 }
 
-impl GridPreview {
+impl FilePreview {
     fn is_bound(&self) -> bool {
         self.object.upgrade().is_some_and(|object| {
             self.item.upgrade().and_then(|item| item.item()) == Some(object.clone().upcast()) && {
                 let entry = object.borrow::<Entry>();
-                entry.file.equal(&self.entry.file)
-                    && !super::preview::source_changed(&entry, &self.entry)
+                entry.file.equal(&self.entry.file) && !preview::source_changed(&entry, &self.entry)
             }
+        })
+    }
+
+    fn in_viewport(&self) -> bool {
+        let Some(row) = self.item.upgrade().and_then(|item| item.child()) else {
+            return false;
+        };
+        if !row.is_mapped() {
+            return false;
+        }
+        let Some(scroller) = row.ancestor(gtk::ScrolledWindow::static_type()) else {
+            return false;
+        };
+        row.compute_bounds(&scroller).is_some_and(|bounds| {
+            bounds.x() + bounds.width() > 0.0
+                && bounds.y() + bounds.height() > 0.0
+                && bounds.x() < scroller.width() as f32
+                && bounds.y() < scroller.height() as f32
         })
     }
 }
 
 fn load_preview(
+    grid: bool,
     item: &gtk::ListItem,
     object: &glib::BoxedAnyObject,
     icon: &gtk::Image,
     entry: &Entry,
-    state: Weak<Window>,
+    state: &Weak<Window>,
 ) {
-    if !super::preview::available(entry) {
+    let video = preview::is_video(entry);
+    if !(grid || video) || !preview::available(entry) {
         return;
     }
     let Some(state) = state.upgrade() else { return };
     if state.uses_remote_storage(&entry.file) || state.archive_contains(&entry.file) {
         return;
     }
-    let mut queue = state.grid_previews.queue.borrow_mut();
-    if queue.len() >= 128 {
-        queue.retain(GridPreview::is_bound);
-    }
-    queue.push_back(GridPreview {
-        entry: entry.clone(),
-        item: item.downgrade(),
-        object: object.downgrade(),
-        icon: icon.downgrade(),
-    });
-    drop(queue);
-    state.run_grid_previews();
+    state
+        .file_previews
+        .queue
+        .borrow_mut()
+        .push_back(FilePreview {
+            entry: entry.clone(),
+            item: item.downgrade(),
+            object: object.downgrade(),
+            icon: icon.downgrade(),
+            grid,
+            video,
+        });
+    state.schedule_file_previews();
 }
 
 impl Window {
-    fn run_grid_previews(&self) {
+    pub(super) fn watch_file_previews(&self, scroller: &gtk::ScrolledWindow) {
+        let weak = self.weak.clone();
+        scroller.connect_map(move |_| {
+            if let Some(state) = weak.upgrade() {
+                state.schedule_file_previews();
+            }
+        });
+        let weak = self.weak.clone();
+        let update = move |_: &gtk::Adjustment| {
+            if let Some(state) = weak.upgrade() {
+                state.schedule_file_previews();
+            }
+        };
+        scroller.vadjustment().connect_changed(update.clone());
+        scroller.vadjustment().connect_value_changed(update);
+    }
+
+    fn schedule_file_previews(&self) {
+        if self.file_previews.scheduled.replace(true) {
+            return;
+        }
+        let weak = self.weak.clone();
+        glib::idle_add_local_once(move || {
+            if let Some(state) = weak.upgrade() {
+                state.file_previews.scheduled.set(false);
+                state.run_file_previews();
+            }
+        });
+    }
+
+    fn run_file_previews(&self) {
         const PARALLEL_PREVIEWS: usize = 3;
-        let jobs = &self.grid_previews;
+        let jobs = &self.file_previews;
+        let mut queue = jobs.queue.borrow_mut();
+        queue.retain(FilePreview::is_bound);
         while jobs.running.get() < PARALLEL_PREVIEWS {
-            let Some(job) = jobs.queue.borrow_mut().pop_back() else {
+            // GTK binds a buffer of rows outside the viewport. Decode video once it reaches view.
+            let Some(index) = queue
+                .iter()
+                .rposition(|job| !job.video || job.in_viewport())
+            else {
                 break;
             };
-            if !job.is_bound() {
-                continue;
-            }
+            let job = queue.remove(index).unwrap();
             jobs.running.set(jobs.running.get() + 1);
             let weak = self.weak.clone();
             glib::spawn_future_local(async move {
                 let preview = if job.is_bound() {
                     let activity = weak.upgrade().map(|state| state.loading_thumbnail());
-                    let preview = super::preview::load(&job.entry, false).await;
+                    let preview = preview::load(&job.entry, false).await;
                     drop(activity);
                     preview
                 } else {
                     None
                 };
                 if let Some(state) = weak.upgrade() {
-                    let running = &state.grid_previews.running;
+                    let running = &state.file_previews.running;
                     running.set(running.get() - 1);
-                    state.run_grid_previews();
+                    state.schedule_file_previews();
                 }
                 let Some(preview) = preview else { return };
                 while job.is_bound() {
@@ -463,14 +520,17 @@ impl Window {
                             .is_some_and(|state| state.view_motion.borrow().is_some());
                     if !landing {
                         if let Some(state) = weak.upgrade()
-                            && let Some(bound) = state
-                                .grid_icons
-                                .borrow_mut()
-                                .get_mut(job.entry.uri().as_str())
+                            && let Some(bound) = if job.grid {
+                                &state.grid_icons
+                            } else {
+                                &state.list_icons
+                            }
+                            .borrow_mut()
+                            .get_mut(job.entry.uri().as_str())
                             && bound.image.upgrade().as_ref() == Some(&icon)
                         {
                             bound.preview = Some(preview.clone());
-                            super::preview::show(&icon, &preview, icon.pixel_size());
+                            preview::show(&icon, &preview, icon.pixel_size());
                         }
                         return;
                     }
