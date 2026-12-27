@@ -7,6 +7,25 @@ impl Window {
         let Some(window) = self.window.upgrade() else {
             return;
         };
+        // Capture only the two side buttons before list and canvas gestures see them.
+        for (button, direction) in [(8, -1), (9, 1)] {
+            let click = gtk::GestureClick::builder()
+                .button(button)
+                .propagation_phase(gtk::PropagationPhase::Capture)
+                .build();
+            let weak = self.weak.clone();
+            click.connect_pressed(move |gesture, _, _, _| {
+                if let Some(state) = weak.upgrade()
+                    && let Some(window) = state.window.upgrade()
+                    && window.visible_dialog().is_none()
+                {
+                    gesture.set_state(gtk::EventSequenceState::Claimed);
+                    state.step(direction);
+                }
+            });
+            window.add_controller(click);
+        }
+
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let weak = self.weak.clone();

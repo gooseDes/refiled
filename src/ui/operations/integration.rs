@@ -109,6 +109,32 @@ fn window_workflow() {
             action.activate(None);
             assert!(state.feature(name));
         }
+        let side_button = |button: u32| {
+            let controllers = window.observe_controllers();
+            let click = (0..controllers.n_items())
+                .filter_map(|i| controllers.item(i).and_downcast::<gtk::GestureClick>())
+                .find(|click| {
+                    click.button() == button
+                        && click.propagation_phase() == gtk::PropagationPhase::Capture
+                })
+                .unwrap();
+            click.emit_by_name::<()>("pressed", &[&1i32, &0f64, &0f64]);
+        };
+        state.navigate(dest.clone());
+        side_button(8);
+        assert!(state.current().equal(&folder));
+        side_button(8);
+        assert!(state.current().equal(&folder));
+        side_button(9);
+        assert!(state.current().equal(&dest));
+        state.show_properties(dest.clone());
+        side_button(8);
+        assert!(state.current().equal(&dest));
+        window.visible_dialog().unwrap().close();
+        settle().await;
+        side_button(8);
+        assert!(state.current().equal(&folder));
+        settle().await;
         state.collect_files(&files);
         state.collect_files(&files);
         assert_eq!(state.tools.pocket.borrow().len(), 2);
