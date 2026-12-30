@@ -26,7 +26,7 @@ Refiled then updates with the rest of your system when you run `sudo pacman -Syu
 For a one-time installation, download the Arch package from [GitHub Releases](https://github.com/gooseDes/refiled/releases/latest) and use its filename.
 
 ```sh
-sudo pacman -U ./refiled-bin-0.8.1-1-x86_64.pkg.tar.zst
+sudo pacman -U ./refiled-bin-0.9.0-1-x86_64.pkg.tar.zst
 ```
 
 **Debian 13 (amd64)**
@@ -34,7 +34,7 @@ sudo pacman -U ./refiled-bin-0.8.1-1-x86_64.pkg.tar.zst
 Download the `.deb` from [GitHub Releases](https://github.com/gooseDes/refiled/releases/latest) and use its filename.
 
 ```sh
-sudo apt install ./refiled_0.8.1-1_amd64.deb
+sudo apt install ./refiled_0.9.0-1_amd64.deb
 ```
 
 Launch **Refiled** from the application menu, or run `refiled /path/to/folder`.
@@ -135,6 +135,8 @@ The project uses GTK 4.12+, libadwaita 1.5+, and GLib/GIO 2.72+. On another dist
 | Keep notes | Right-click the canvas background to create a note. Double-click a note to edit it. |
 | Convert a local file | Right-click a supported file and choose **Convert To…**. Refiled saves the result beside the source with a unique name. |
 | Compress an image or video | Right-click a local image or video and choose **Compress to Size…**. Enter a maximum size in MB. Refiled uses an available FFmpeg hardware encoder and saves a copy beside the source if it meets the limit. |
+| Create an archive | Select one or more local files or folders, right-click the selection, and choose **Compress…**. Select ZIP or 7z. Refiled saves the archive in the selection's parent folder. |
+| Run a program | Turn on **Execute as Program** in a local program file's **Properties**, then choose **Run** from its context menu. Windows executables require Wine. |
 | Inspect a folder | Click for a scrollable preview, double-click to enter, or press Esc to dismiss the preview. Drag an item from the preview to move it up into the current folder. |
 | Browse an archive | Double-click a local archive to browse its contents. Refiled reads the archive listing first and decompresses the selected items when you open or copy them. |
 | Extract an archive | Right-click a local archive and choose **Extract Here** or **Extract To…**. Files already at the destination keep their names. When extracting beside an archive on the canvas, the new items appear around it. |

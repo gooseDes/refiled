@@ -42,6 +42,7 @@ pub(super) enum Job {
     EmptyTrash,
     Convert(gio::File, Format),
     Compress(gio::File, Media, u64),
+    CreateArchive(Vec<gio::File>, archive::CreateFormat),
     Archive {
         file: gio::File,
         password: Option<String>,
@@ -179,7 +180,9 @@ impl Window {
                 self.archive_contains(&change.movement.from)
                     || self.archive_contains(&change.movement.to)
             }),
-            Job::Trash(files) => files.iter().any(|file| self.archive_contains(file)),
+            Job::Trash(files) | Job::CreateArchive(files, _) => {
+                files.iter().any(|file| self.archive_contains(file))
+            }
             Job::CopyDrop { destination, .. } => self.archive_contains(destination),
             Job::Paste {
                 files,
@@ -354,8 +357,8 @@ impl Window {
                 } => {
                     state.run_archive(file, password, action, &cancel).await;
                 }
-                job @ (Job::Convert(..) | Job::Compress(..)) => {
-                    let compressing = matches!(job, Job::Compress(..));
+                job @ (Job::Convert(..) | Job::Compress(..) | Job::CreateArchive(..)) => {
+                    let compressing = matches!(job, Job::Compress(..) | Job::CreateArchive(..));
                     let (label, failure) = if compressing {
                         (tr("Compressing…"), tr("Compression failed:"))
                     } else {
@@ -374,6 +377,9 @@ impl Window {
                         }
                         Job::Compress(file, media, limit) => {
                             compression::compress(&file, media, limit, &cancel).await
+                        }
+                        Job::CreateArchive(files, format) => {
+                            archive::create(&files, format, &cancel).await.map(Some)
                         }
                         _ => unreachable!(),
                     };

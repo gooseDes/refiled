@@ -10,6 +10,7 @@ mod conversion;
 mod copy_files;
 mod details;
 mod dialog_backdrop;
+mod executable;
 mod file_drag;
 mod file_model;
 mod file_previews;

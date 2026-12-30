@@ -26,6 +26,7 @@ enum Command {
     Terminal,
     Properties(gio::File),
     Open(Entry),
+    Run(gio::File),
     OpenInNewWindow(Entry),
     OpenInNewTab(gio::File),
     Place(PlaceTarget, PlaceAction),
@@ -41,6 +42,7 @@ enum Command {
     Share(Device, Vec<gio::File>),
     Convert(gio::File, Format),
     Compress(Entry, Media),
+    CreateArchive(Vec<gio::File>),
     Extract {
         file: gio::File,
         canvas: bool,
@@ -71,6 +73,7 @@ impl Command {
             Self::Terminal => state.open_terminal(),
             Self::Properties(file) => state.show_properties(file.clone()),
             Self::Open(entry) => state.open_entry(entry),
+            Self::Run(file) => state.run_program(file.clone()),
             Self::OpenInNewWindow(entry) => state.open_entry_in_new_window(entry),
             Self::OpenInNewTab(file) => state.open_in_new_tab(file.clone()),
             Self::Place(target, action) => match target {
@@ -90,6 +93,7 @@ impl Command {
             Self::Restore(entry) => state.restore(entry),
             Self::Convert(file, format) => state.enqueue(Job::Convert(file.clone(), *format)),
             Self::Compress(entry, media) => state.compression_dialog(entry, *media),
+            Self::CreateArchive(files) => state.create_archive_dialog(files.clone()),
             Self::Extract {
                 file,
                 canvas,
@@ -231,7 +235,11 @@ impl Window {
         if trashed {
             sections.push(vec![(tr("Restore"), Command::Restore(entry.clone()))]);
         } else {
+            let files = self.context_files(entry, canvas);
             let mut open = vec![(tr("Open"), Command::Open(entry.clone()))];
+            if files.len() == 1 && self.can_run(entry) {
+                open.insert(0, (tr("Run"), Command::Run(file.clone())));
+            }
             if entry.is_folder() || archive::supported(entry) {
                 open.push((
                     tr("Open in New Window"),
@@ -283,7 +291,14 @@ impl Window {
                     Command::Compress(entry.clone(), media),
                 ));
             }
-            let files = self.context_files(entry, canvas);
+            if files.iter().all(|file| {
+                file.is_native()
+                    && file.parent().is_some()
+                    && !self.archive_contains(file)
+                    && !self.uses_remote_storage(file)
+            }) {
+                open.push((tr("Compress…"), Command::CreateArchive(files.clone())));
+            }
             if !archived
                 && entry.info.file_type() == gio::FileType::Regular
                 && files.iter().all(gio::File::is_native)

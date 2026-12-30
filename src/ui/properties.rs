@@ -3,7 +3,7 @@ use adw::prelude::*;
 use gettextrs::{gettext as tr, ngettext};
 use gtk::{gio, glib};
 
-const INFO: &str = "standard::type,standard::display-name,standard::fast-content-type,standard::icon,standard::size,time::modified,time::created,access::can-read,access::can-write,owner::user,owner::group,unix::mode";
+const INFO: &str = "standard::type,standard::is-symlink,standard::display-name,standard::content-type,standard::fast-content-type,standard::icon,standard::size,time::modified,time::created,access::can-read,access::can-write,owner::user,owner::group,unix::mode";
 
 fn date_row(title: &str) -> (gtk::Box, gtk::Label) {
     let row = gtk::Box::new(gtk::Orientation::Vertical, 3);
@@ -160,12 +160,18 @@ impl Window {
             }
             populate_date(&modified_row, &modified, info.modification_date_time());
             populate_date(&created_row, &created, info.creation_date_time());
-            populate_permissions(&permissions, &info, directory);
+            let mode_row = populate_permissions(&permissions, &info, directory);
             open.set_visible(true);
             let entry = crate::files::Entry {
                 file: file.clone(),
                 info: info.clone(),
             };
+            if let Some(mode_row) = mode_row
+                && let Some(state) = weak.upgrade()
+                && let Some(row) = state.executable_switch(&entry, &mode_row)
+            {
+                list.prepend(&row);
+            }
             if !file.has_uri_scheme("trash") && (directory || super::archive::supported(&entry))
                 || file.uri() == "trash:///"
             {
@@ -269,7 +275,11 @@ impl Window {
     }
 }
 
-fn populate_permissions(row: &adw::ExpanderRow, info: &gio::FileInfo, directory: bool) {
+fn populate_permissions(
+    row: &adw::ExpanderRow,
+    info: &gio::FileInfo,
+    directory: bool,
+) -> Option<adw::ActionRow> {
     let readable = info.boolean("access::can-read");
     let writable = info.boolean("access::can-write");
     let description = match (readable, writable, directory) {
@@ -290,18 +300,20 @@ fn populate_permissions(row: &adw::ExpanderRow, info: &gio::FileInfo, directory:
             );
         }
     }
-    if info.has_attribute("unix::mode") {
-        row.add_row(
-            &adw::ActionRow::builder()
-                .title(tr("Mode"))
-                .subtitle(format!(
-                    "{:04o}",
-                    info.attribute_uint32("unix::mode") & 0o7777
-                ))
-                .build(),
-        );
-    }
     row.set_visible(true);
+    let mode = info.has_attribute("unix::mode").then(|| {
+        adw::ActionRow::builder()
+            .title(tr("Mode"))
+            .subtitle(format!(
+                "{:04o}",
+                info.attribute_uint32("unix::mode") & 0o7777
+            ))
+            .build()
+    });
+    if let Some(mode) = &mode {
+        row.add_row(mode);
+    }
+    mode
 }
 
 pub(super) async fn measure(folder: gio::File, strict: bool) -> Option<(u64, u64)> {

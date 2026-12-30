@@ -14,7 +14,9 @@ use std::{
     rc::Rc,
 };
 
+mod create;
 mod index;
+pub(super) use create::{Format as CreateFormat, create};
 pub(super) use index::Archive;
 
 struct Unpacked {
@@ -147,6 +149,10 @@ async fn extract(
     Ok(())
 }
 
+fn archiver() -> Option<PathBuf> {
+    glib::find_program_in_path("7z").or_else(|| glib::find_program_in_path("7zz"))
+}
+
 async fn run_7z(
     input: &Path,
     output: Option<&Path>,
@@ -156,9 +162,8 @@ async fn run_7z(
 ) -> Result<glib::Bytes, Error> {
     let sandbox = glib::find_program_in_path("bwrap")
         .ok_or_else(|| Error::Failed(tr("Bubblewrap is required to open archives.")))?;
-    let archiver = glib::find_program_in_path("7z")
-        .or_else(|| glib::find_program_in_path("7zz"))
-        .ok_or_else(|| Error::Failed(tr("7-Zip is required to open archives.")))?;
+    let archiver =
+        archiver().ok_or_else(|| Error::Failed(tr("7-Zip is required to open archives.")))?;
     let filename = input
         .file_name()
         .ok_or_else(|| Error::Failed(tr("The archive has no file name.")))?;

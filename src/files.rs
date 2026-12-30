@@ -1,7 +1,7 @@
 use gio::prelude::*;
 use gtk::{gio, glib};
 
-pub const ATTRIBUTES: &str = "standard::name,standard::display-name,standard::type,standard::is-hidden,standard::is-symlink,standard::size,standard::fast-content-type,time::modified,time::modified-usec,trash::orig-path";
+pub const ATTRIBUTES: &str = "standard::name,standard::display-name,standard::type,standard::is-hidden,standard::is-symlink,standard::size,standard::fast-content-type,time::modified,time::modified-usec,trash::orig-path,access::can-execute,unix::mode";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]

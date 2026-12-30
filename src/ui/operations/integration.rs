@@ -196,6 +196,7 @@ fn window_workflow() {
         assert!(state.current().equal(&dest));
         state.close_current_tab();
         settle().await;
+        program_and_archive_workflow(&state, &window, &folder, &dest, root).await;
         {
             let mut layout = state.layout.borrow_mut();
             layout.open = true;
@@ -217,4 +218,134 @@ fn window_workflow() {
         assert_eq!(state.layout.borrow().pins.len(), 2);
         window.close();
     });
+}
+
+async fn program_and_archive_workflow(
+    state: &Window,
+    window: &adw::ApplicationWindow,
+    folder: &gio::File,
+    directory: &gio::File,
+    root: &std::path::Path,
+) {
+    let script = folder.child("sample.sh");
+    fs::write(
+        script.path().unwrap(),
+        "#!/bin/sh\nprintf ran > run-result\n",
+    )
+    .unwrap();
+    state.load(false);
+    wait_until(|| {
+        state
+            .entries
+            .borrow()
+            .iter()
+            .any(|entry| entry.file.equal(&script))
+    })
+    .await;
+    let open_menu = || {
+        let entry = state
+            .entries
+            .borrow()
+            .iter()
+            .find(|entry| entry.file.equal(&script))
+            .unwrap()
+            .clone();
+        state.file_menu(state.panel.upcast_ref(), &entry, 20.0, 20.0, false);
+        find_widget(&state.panel, &|_: &gtk::Popover| true).unwrap()
+    };
+    let button = |menu: &gtk::Popover, title: &str| {
+        find_widget(menu, &|button: &gtk::Button| {
+            button
+                .child()
+                .and_downcast::<gtk::Label>()
+                .is_some_and(|label| label.label() == title)
+        })
+    };
+
+    let menu = open_menu();
+    assert!(button(&menu, "Run").is_none());
+    button(&menu, "Properties").unwrap().emit_clicked();
+    let properties = window.visible_dialog().unwrap();
+    let switch = || {
+        find_widget(&properties, &|row: &adw::SwitchRow| {
+            row.title() == "Execute as Program"
+        })
+    };
+    wait_until(|| switch().is_some()).await;
+    let switch = switch().unwrap();
+    assert!(!switch.is_active());
+    switch.set_active(true);
+    wait_until(|| {
+        switch.is_sensitive()
+            && state
+                .entries
+                .borrow()
+                .iter()
+                .any(|entry| entry.file.equal(&script) && state.can_run(entry))
+    })
+    .await;
+    properties.close();
+    wait_until(|| window.visible_dialog().is_none()).await;
+
+    let menu = open_menu();
+    button(&menu, "Run").unwrap().emit_clicked();
+    wait_until(|| root.join("run-result").is_file()).await;
+    assert_eq!(fs::read_to_string(root.join("run-result")).unwrap(), "ran");
+
+    for (selection, format, output) in [
+        (vec![script.clone()], 0, "sample.zip"),
+        (vec![script.clone(), directory.clone()], 1, "Archive.7z"),
+    ] {
+        state.reveal_selection(&selection);
+        let menu = open_menu();
+        button(&menu, "Compress…").unwrap().emit_clicked();
+        wait_until(|| {
+            window
+                .visible_dialog()
+                .is_some_and(|dialog| dialog.is::<adw::AlertDialog>())
+        })
+        .await;
+        let dialog = window
+            .visible_dialog()
+            .and_downcast::<adw::AlertDialog>()
+            .unwrap();
+        find_widget(&dialog, &|_: &adw::ComboRow| true)
+            .unwrap()
+            .set_selected(format);
+        find_widget(&dialog, &|button: &gtk::Button| {
+            button.label().as_deref() == Some("Compress")
+        })
+        .unwrap()
+        .emit_clicked();
+        wait_until(|| root.join(output).is_file() && state.operations.cancel.borrow().is_none())
+            .await;
+    }
+}
+
+fn find_widget<T: IsA<gtk::Widget>>(
+    root: &impl IsA<gtk::Widget>,
+    matches: &impl Fn(&T) -> bool,
+) -> Option<T> {
+    let root = root.upcast_ref::<gtk::Widget>();
+    if let Some(widget) = root.downcast_ref::<T>().filter(|widget| matches(widget)) {
+        return Some(widget.clone());
+    }
+    let mut child = root.first_child();
+    while let Some(widget) = child {
+        if let Some(found) = find_widget(&widget, matches) {
+            return Some(found);
+        }
+        child = widget.next_sibling();
+    }
+    None
+}
+
+async fn wait_until(mut condition: impl FnMut() -> bool) {
+    for _ in 0..100 {
+        if condition() {
+            return;
+        }
+        glib::timeout_future(Duration::from_millis(50)).await;
+    }
+    panic!("The expected window state did not appear");
 }

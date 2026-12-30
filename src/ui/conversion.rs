@@ -495,7 +495,14 @@ pub(super) async fn run(program: &str, args: &[&OsStr], cancel: &gio::Cancellabl
 }
 
 async fn run_program(program: &Path, args: &[&OsStr], cancel: &gio::Cancellable) -> Result<()> {
-    communicate(program, args, gio::SubprocessFlags::STDOUT_SILENCE, cancel).await?;
+    communicate(
+        program,
+        args,
+        None,
+        gio::SubprocessFlags::STDOUT_SILENCE,
+        cancel,
+    )
+    .await?;
     Ok(())
 }
 
@@ -506,14 +513,15 @@ pub(super) async fn capture(
 ) -> Result<glib::Bytes> {
     let path = glib::find_program_in_path(program)
         .ok_or_else(|| io::Error::other(format!("{} {}", tr("Converter unavailable:"), program)))?;
-    communicate(&path, args, gio::SubprocessFlags::STDOUT_PIPE, cancel)
+    communicate(&path, args, None, gio::SubprocessFlags::STDOUT_PIPE, cancel)
         .await?
         .ok_or_else(|| io::Error::other(tr("The converter returned no data.")).into())
 }
 
-async fn communicate(
+pub(super) async fn communicate(
     program: &Path,
     args: &[&OsStr],
+    directory: Option<&Path>,
     stdout: gio::SubprocessFlags,
     cancel: &gio::Cancellable,
 ) -> Result<Option<glib::Bytes>> {
@@ -521,7 +529,11 @@ async fn communicate(
     let argv: Vec<_> = std::iter::once(program.as_os_str())
         .chain(args.iter().copied())
         .collect();
-    let process = gio::Subprocess::newv(&argv, stdout | gio::SubprocessFlags::STDERR_PIPE)?;
+    let launcher = gio::SubprocessLauncher::new(stdout | gio::SubprocessFlags::STDERR_PIPE);
+    if let Some(directory) = directory {
+        launcher.set_cwd(directory);
+    }
+    let process = launcher.spawn(&argv)?;
     let child = process.clone();
     let handler = cancel.connect_cancelled_local(move |_| child.force_exit());
     let result = process.communicate_future(None).await;
@@ -538,7 +550,7 @@ async fn communicate(
         .as_deref()
         .and_then(|message| message.lines().find(|line| !line.trim().is_empty()));
     Err(io::Error::other(detail.map_or_else(
-        || tr("The converter could not read or encode this file."),
+        || tr("The program exited with an error."),
         |line| line.chars().take(260).collect(),
     ))
     .into())
