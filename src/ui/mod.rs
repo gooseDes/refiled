@@ -25,6 +25,7 @@ mod media;
 mod motion;
 mod name_dialog;
 mod notes;
+mod open_with;
 mod operations;
 mod organize;
 mod path_entry;
@@ -1339,43 +1340,11 @@ impl Window {
             });
             return;
         }
-        let Some(window) = self.window.upgrade() else {
-            return;
-        };
-        if !ask {
-            let file = file.clone();
-            let context = gtk::prelude::WidgetExt::display(&window).app_launch_context();
-            let weak = self.weak.clone();
-            glib::spawn_future_local(async move {
-                let result = async {
-                    let app = file
-                        .query_default_handler_future(glib::Priority::DEFAULT)
-                        .await?;
-                    app.launch_uris_future(&[&file.uri()], Some(&context)).await
-                }
-                .await;
-                if let (Err(error), Some(state)) = (result, weak.upgrade()) {
-                    state.toast(&format!(
-                        "{} {}",
-                        tr("Could not open file:"),
-                        glib::markup_escape_text(&error.to_string())
-                    ));
-                }
-            });
-            return;
+        if ask {
+            self.choose_file_app(file.clone());
+        } else {
+            self.launch_external_file(file.clone(), None);
         }
-        let launcher = gtk::FileLauncher::new(Some(file));
-        launcher.set_always_ask(true);
-        let blur = self.native_modal();
-        let weak = self.weak.clone();
-        launcher.launch(Some(&window), gio::Cancellable::NONE, move |result| {
-            drop(blur);
-            if let (Err(error), Some(state)) = (result, weak.upgrade())
-                && !error.matches(gtk::DialogError::Dismissed)
-            {
-                state.toast(&error.to_string());
-            }
-        });
     }
 
     fn toast(&self, message: &str) {
